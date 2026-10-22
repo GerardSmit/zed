@@ -102,8 +102,16 @@ impl TextSystem {
     }
 
     /// Add a font's data to the text system.
+    ///
+    /// Forgets every font lookup that failed before, so a family that was missing when it was
+    /// first asked for (and so painted with a fallback) resolves to the added face from now on
+    /// rather than staying on the cached failure.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.platform_text_system.add_fonts(fonts)
+        let result = self.platform_text_system.add_fonts(fonts);
+        self.font_ids_by_font
+            .write()
+            .retain(|_, font_id| font_id.is_ok());
+        result
     }
 
     /// Get the FontId for the configure font family and style.
