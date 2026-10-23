@@ -1325,6 +1325,8 @@ pub struct Window {
     sprite_atlas: Arc<dyn PlatformAtlas>,
     text_system: Arc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    /// A mode set by [`Window::with_text_rendering_mode`] for the glyphs painted inside it.
+    text_rendering_override: Option<TextRenderingMode>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -2055,6 +2057,7 @@ impl Window {
             sprite_atlas,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
+            text_rendering_override: None,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
@@ -4189,6 +4192,20 @@ impl Window {
         }
     }
 
+    /// Paint the glyphs drawn in `f` with `mode` instead of the application's text rendering mode,
+    /// for content that should look like another program's (a document page drawn in grayscale as
+    /// Word draws it, while the rest of the window keeps subpixel text). The innermost call wins.
+    pub fn with_text_rendering_mode<R>(
+        &mut self,
+        mode: TextRenderingMode,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.text_rendering_override.replace(mode);
+        let result = f(self);
+        self.text_rendering_override = previous;
+        result
+    }
+
     /// Clip painted children to rounded bounds using disjoint device-pixel scissor bands.
     /// The middle stays one rectangle; only visible corner rows need additional masks.
     pub(crate) fn with_rounded_clip<R>(
@@ -5296,7 +5313,10 @@ impl Window {
             return false;
         }
 
-        let mode = match self.text_rendering_mode.get() {
+        let mode = match self
+            .text_rendering_override
+            .unwrap_or_else(|| self.text_rendering_mode.get())
+        {
             TextRenderingMode::PlatformDefault => self
                 .text_system()
                 .recommended_rendering_mode(font_id, font_size),
