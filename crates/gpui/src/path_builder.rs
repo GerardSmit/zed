@@ -248,16 +248,35 @@ impl PathBuilder {
             self.raw.build()
         };
 
-        match self.style {
-            PathStyle::Stroke(options) => Self::tessellate_stroke(self.dash_array, &path, &options),
-            PathStyle::Fill(options) => Self::tessellate_fill(&path, &options),
-        }
+        // Tessellate the shape with its first point at the origin, and keep
+        // the triangles: the same shape built again, wherever it is drawn
+        // (a sparkline in every row, a chart redrawn each frame), is then
+        // moved rather than tessellated again. A miss tessellates the same
+        // moved shape, so a hit gives exactly what a miss would.
+        let Some(origin) = path.iter().next().map(|event| event.from()) else {
+            return Ok(Self::build_path(VertexBuffers::new()));
+        };
+        let path = path.transformed(&Transform::translation(-origin.x, -origin.y));
+        let key = path_cache::key(&path, &self.style, self.dash_array.as_deref());
+        let buffers = match path_cache::get(&key) {
+            Some(buffers) => buffers,
+            None => {
+                let buffers = match &self.style {
+                    PathStyle::Stroke(options) => {
+                        Self::tessellate_stroke(self.dash_array, &path, options)?
+                    }
+                    PathStyle::Fill(options) => Self::tessellate_fill(&path, options)?,
+                };
+                path_cache::insert(key, buffers)
+            }
+        };
+        Ok(Self::build_path_at(&buffers, origin.to_vector()))
     }
 
     fn tessellate_fill(
         path: &lyon::path::Path,
         options: &FillOptions,
-    ) -> Result<Path<Pixels>, Error> {
+    ) -> Result<VertexBuffers<lyon::math::Point, u16>, Error> {
         // Will contain the result of the tessellation.
         let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
         let mut tessellator = FillTessellator::new();
@@ -269,14 +288,14 @@ impl PathBuilder {
             &mut BuffersBuilder::new(&mut buf, |vertex: FillVertex| vertex.position()),
         )?;
 
-        Ok(Self::build_path(buf))
+        Ok(buf)
     }
 
     fn tessellate_stroke(
         dash_array: Option<Vec<Pixels>>,
         path: &lyon::path::Path,
         options: &StrokeOptions,
-    ) -> Result<Path<Pixels>, Error> {
+    ) -> Result<VertexBuffers<lyon::math::Point, u16>, Error> {
         let path = if let Some(dash_array) = dash_array {
             let measurements = lyon::algorithms::measure::PathMeasurements::from_path(path, 0.01);
             let mut sampler = measurements
@@ -315,16 +334,21 @@ impl PathBuilder {
             &mut BuffersBuilder::new(&mut buf, |vertex: StrokeVertex| vertex.position()),
         )?;
 
-        Ok(Self::build_path(buf))
+        Ok(buf)
     }
 
     /// Builds a [`Path`] from a [`lyon::tessellation::VertexBuffers`].
     pub fn build_path(buf: VertexBuffers<lyon::math::Point, u16>) -> Path<Pixels> {
+        Self::build_path_at(&buf, Vector::zero())
+    }
+
+    /// Builds a [`Path`] from tessellated buffers, each vertex moved by `offset`.
+    fn build_path_at(buf: &VertexBuffers<lyon::math::Point, u16>, offset: Vector) -> Path<Pixels> {
         if buf.vertices.is_empty() {
             return Path::new(Point::default());
         }
 
-        let first_point = buf.vertices[0];
+        let first_point = buf.vertices[0] + offset;
 
         let mut path = Path::new(first_point.into());
         for i in 0..buf.indices.len() / 3 {
@@ -332,9 +356,9 @@ impl PathBuilder {
             let i1 = buf.indices[i * 3 + 1] as usize;
             let i2 = buf.indices[i * 3 + 2] as usize;
 
-            let v0 = buf.vertices[i0];
-            let v1 = buf.vertices[i1];
-            let v2 = buf.vertices[i2];
+            let v0 = buf.vertices[i0] + offset;
+            let v1 = buf.vertices[i1] + offset;
+            let v2 = buf.vertices[i2] + offset;
 
             path.push_triangle(
                 (v0.into(), v1.into(), v2.into()),
@@ -343,5 +367,213 @@ impl PathBuilder {
         }
 
         path
+    }
+}
+
+/// Tessellated shapes kept from one build to the next, by their outline
+/// (moved to start at the origin), style and dashes.
+///
+/// Per thread, two generations: entries used since the last turn and those
+/// used before it. A hit in the older moves the entry to the newer; when the
+/// newer outgrows [`KEPT`] shapes or [`KEPT_BYTES`], it becomes the older and
+/// the older is dropped. So at most `2 * KEPT_BYTES` (plus one oversized
+/// shape) is held, and a shape not built for a whole generation is let go.
+/// Ported in spirit from longbridge/gpui-fast's `fast/path_cache.rs`.
+mod path_cache {
+    use super::{PathStyle, Pixels};
+    use collections::FxHashMap;
+    use lyon::path::Event;
+    use lyon::tessellation::{LineCap, LineJoin, VertexBuffers};
+    use std::{cell::RefCell, rc::Rc};
+
+    pub(super) const KEPT: usize = 2048;
+    pub(super) const KEPT_BYTES: usize = 8 * 1024 * 1024;
+
+    type Buffers = VertexBuffers<lyon::math::Point, u16>;
+
+    #[derive(Default)]
+    struct Generations {
+        newer: FxHashMap<Rc<[u32]>, (Rc<Buffers>, usize)>,
+        older: FxHashMap<Rc<[u32]>, (Rc<Buffers>, usize)>,
+        bytes: usize,
+    }
+
+    impl Generations {
+        fn get(&mut self, key: &[u32]) -> Option<Rc<Buffers>> {
+            if let Some((buffers, _)) = self.newer.get(key) {
+                return Some(buffers.clone());
+            }
+            let (key, (buffers, bytes)) = self.older.remove_entry(key)?;
+            self.insert(key, buffers.clone(), bytes);
+            Some(buffers)
+        }
+
+        fn insert(&mut self, key: Rc<[u32]>, buffers: Rc<Buffers>, bytes: usize) {
+            if self.newer.len() >= KEPT || self.bytes + bytes > KEPT_BYTES {
+                self.older = std::mem::take(&mut self.newer);
+                self.bytes = 0;
+            }
+            self.bytes += bytes;
+            self.newer.insert(key, (buffers, bytes));
+        }
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Generations> = RefCell::default();
+    }
+
+    /// The exact key of a shape: every event's points, the style's fields
+    /// and the dashes, as bits, so equal keys tessellate identically.
+    pub(super) fn key(
+        path: &lyon::path::Path,
+        style: &PathStyle,
+        dash_array: Option<&[Pixels]>,
+    ) -> Vec<u32> {
+        let mut key = Vec::with_capacity(64);
+        let mut point = |key: &mut Vec<u32>, p: lyon::math::Point| {
+            key.push(p.x.to_bits());
+            key.push(p.y.to_bits());
+        };
+        for event in path.iter() {
+            match event {
+                Event::Begin { at } => {
+                    key.push(0);
+                    point(&mut key, at);
+                }
+                Event::Line { to, .. } => {
+                    key.push(1);
+                    point(&mut key, to);
+                }
+                Event::Quadratic { ctrl, to, .. } => {
+                    key.push(2);
+                    point(&mut key, ctrl);
+                    point(&mut key, to);
+                }
+                Event::Cubic {
+                    ctrl1, ctrl2, to, ..
+                } => {
+                    key.push(3);
+                    point(&mut key, ctrl1);
+                    point(&mut key, ctrl2);
+                    point(&mut key, to);
+                }
+                Event::End { close, .. } => key.push(4 + close as u32),
+            }
+        }
+        let cap = |cap: LineCap| cap as u32;
+        let join = |join: LineJoin| join as u32;
+        match style {
+            PathStyle::Stroke(options) => {
+                key.extend([
+                    u32::MAX,
+                    cap(options.start_cap),
+                    cap(options.end_cap),
+                    join(options.line_join),
+                    options.line_width.to_bits(),
+                    options.variable_line_width.map_or(u32::MAX, |index| index as u32),
+                    options.miter_limit.to_bits(),
+                    options.tolerance.to_bits(),
+                ]);
+            }
+            PathStyle::Fill(options) => {
+                key.extend([
+                    u32::MAX - 1,
+                    options.tolerance.to_bits(),
+                    options.fill_rule as u32,
+                    options.sweep_orientation as u32,
+                    options.handle_intersections as u32,
+                ]);
+            }
+        }
+        if let Some(dashes) = dash_array {
+            key.push(u32::MAX - 2);
+            key.extend(dashes.iter().map(|dash| dash.0.to_bits()));
+        }
+        key
+    }
+
+    pub(super) fn get(key: &[u32]) -> Option<Rc<Buffers>> {
+        CACHE.with(|cache| cache.borrow_mut().get(key))
+    }
+
+    pub(super) fn insert(key: Vec<u32>, buffers: Buffers) -> Rc<Buffers> {
+        let bytes = key.len() * size_of::<u32>()
+            + buffers.vertices.len() * size_of::<lyon::math::Point>()
+            + buffers.indices.len() * size_of::<u16>();
+        let buffers = Rc::new(buffers);
+        CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(Rc::from(key), buffers.clone(), bytes)
+        });
+        buffers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PathBuilder, path_cache};
+    use crate::{Path, Pixels, point, px};
+
+    fn sparkline(x: f32, y: f32, dashed: bool) -> Path<Pixels> {
+        let mut builder = PathBuilder::stroke(px(1.5));
+        if dashed {
+            builder = builder.dash_array(&[px(3.), px(2.)]);
+        }
+        builder.move_to(point(px(x), px(y)));
+        builder.line_to(point(px(x + 10.), px(y + 4.)));
+        builder.curve_to(point(px(x + 30.), px(y - 2.)), point(px(x + 20.), px(y + 9.)));
+        builder.build().unwrap()
+    }
+
+    fn vertices(path: &Path<Pixels>, dx: f32, dy: f32) -> Vec<(f32, f32)> {
+        path.vertices
+            .iter()
+            .map(|vertex| (vertex.xy_position.x.0 - dx, vertex.xy_position.y.0 - dy))
+            .collect()
+    }
+
+    #[test]
+    fn a_shape_built_again_elsewhere_is_the_same_shape_moved() {
+        for dashed in [false, true] {
+            let first = sparkline(10., 20., dashed);
+            let moved = sparkline(310., 420., dashed);
+            assert!(!first.vertices.is_empty());
+            let (first, moved) = (vertices(&first, 0., 0.), vertices(&moved, 300., 400.));
+            assert_eq!(first.len(), moved.len());
+            for (a, b) in first.iter().zip(&moved) {
+                assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} != {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cached_shape_equals_one_tessellated_afresh() {
+        let cached = sparkline(5., 5., false);
+        let again = sparkline(5., 5., false);
+        // A thread of its own starts with an empty cache, so this one misses.
+        let fresh = std::thread::spawn(|| vertices(&sparkline(5., 5., false), 0., 0.))
+            .join()
+            .unwrap();
+        assert_eq!(vertices(&cached, 0., 0.), fresh);
+        assert_eq!(vertices(&again, 0., 0.), fresh);
+    }
+
+    #[test]
+    fn fill_and_stroke_of_one_outline_are_kept_apart() {
+        let mut fill = PathBuilder::fill();
+        fill.move_to(point(px(0.), px(0.)));
+        fill.line_to(point(px(10.), px(0.)));
+        fill.line_to(point(px(10.), px(10.)));
+        fill.close();
+        let fill = fill.build().unwrap();
+        let mut stroke = PathBuilder::stroke(px(1.));
+        stroke.move_to(point(px(0.), px(0.)));
+        stroke.line_to(point(px(10.), px(0.)));
+        stroke.line_to(point(px(10.), px(10.)));
+        stroke.close();
+        let stroke = stroke.build().unwrap();
+        assert_ne!(fill.vertices.len(), stroke.vertices.len());
+        let _ = (path_cache::KEPT, path_cache::KEPT_BYTES);
     }
 }
