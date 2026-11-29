@@ -1008,6 +1008,8 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    /// Which composition surface each stretch of `scene` targets; empty without composition.
+    pub(crate) composition: crate::composition::FrameComposition,
     pub(crate) hitboxes: Vec<Hitbox>,
     hitbox_keys: FxHashMap<HitboxId, ScrollTargetKey>,
     hitbox_key_counts: FxHashMap<GlobalElementId, usize>,
@@ -1054,6 +1056,8 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     window_control_hitboxes_index: usize,
+    // Read only where the debug bounds are replayed, which is a test-support build.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     debug_bounds_index: usize,
     line_layout_index: LineLayoutIndex,
 }
@@ -1068,6 +1072,7 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            composition: Default::default(),
             hitboxes: Vec::new(),
             hitbox_keys: FxHashMap::default(),
             hitbox_key_counts: FxHashMap::default(),
@@ -1097,6 +1102,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.composition.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -1330,6 +1336,8 @@ pub struct Window {
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
+    /// The window's surface tree; unused until [`Window::enable_window_composition`].
+    pub(crate) composition: crate::composition::WindowCompositionHandle,
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
@@ -2066,6 +2074,7 @@ impl Window {
             invalidator,
             removed: false,
             platform_window,
+            composition: Default::default(),
             display_id,
             is_resizable,
             is_minimizable,
@@ -3647,7 +3656,8 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        // Without window composition this is `platform_window.draw` of the rendered scene.
+        crate::composition::present(self);
         self.rendered_frame.scene.clear_damage();
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
@@ -3783,11 +3793,15 @@ impl Window {
 
         // Now actually paint the elements.
         self.invalidator.set_phase(DrawPhase::Paint);
+        // With window composition the root view paints onto the base surface, below native
+        // surfaces, and deferred and window-level draws onto the overlay surface above them.
+        crate::composition::begin_base(self);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
+        crate::composition::begin_overlay(self);
         self.paint_deferred_draws(cx);
 
         if let Some(mut prompt_element) = prompt_element {
@@ -4216,6 +4230,7 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        crate::composition::reuse_paint(self, range.start.scene_index..range.end.scene_index);
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,

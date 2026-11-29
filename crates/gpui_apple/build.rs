@@ -21,6 +21,7 @@ mod macos_build {
         {
             emit_stitched_shaders(&header_path);
             translate_wgsl_shaders();
+            translate_backdrop_passes();
         }
         #[cfg(not(feature = "runtime_shaders"))]
         {
@@ -28,7 +29,28 @@ mod macos_build {
             println!("cargo:rerun-if-changed={}", shader_path.display());
             compile_metal_library(shader_path, Some(&header_path), "shaders");
             compile_metal_library(&translate_wgsl_shaders(), None, "wgsl_shaders");
+            compile_metal_library(&translate_backdrop_passes(), None, "wgsl_passes");
         }
+    }
+
+    /// Writes the Metal translation of the backdrop blur's passes, and the slots and entry points
+    /// the renderer binds them with, to `OUT_DIR` as `wgsl_passes.metal` and `wgsl_passes.rs`.
+    fn translate_backdrop_passes() -> PathBuf {
+        let translation = match gpui_shader_build::translate_passes(
+            gpui_shader_build::Target::Metal,
+            &gpui_shader_build::BACKDROP_PASSES,
+        ) {
+            Ok(translation) => translation,
+            Err(error) => {
+                println!("cargo::error=WGSL backdrop pass translation failed:\n{error}");
+                std::process::exit(1);
+            }
+        };
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let source_path = out_dir.join("wgsl_passes.metal");
+        std::fs::write(&source_path, &translation.source).unwrap();
+        std::fs::write(out_dir.join("wgsl_passes.rs"), translation.rust_constants()).unwrap();
+        source_path
     }
 
     /// Writes the Metal translation of the primitives drawn from `gpui_wgpu`'s WGSL, and the Rust

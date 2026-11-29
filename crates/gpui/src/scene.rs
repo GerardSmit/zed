@@ -1429,6 +1429,114 @@ pub struct BackdropBlur {
     pub over_layer: bool,
 }
 
+/// The largest factor a backdrop is downsampled by before it is blurred.
+pub const BACKDROP_MAX_DOWNSCALE: u32 = 16;
+
+/// A backdrop is downsampled until its standard deviation is at most this many blur texels, which
+/// keeps the Gaussian passes to a dozen taps a side whatever the radius.
+pub const BACKDROP_MAX_LOW_SIGMA: f32 = 4.0;
+
+/// The size of the two textures a renderer's backdrop blur passes ping-pong between, for a target
+/// of `width` × `height`: half of it, since a backdrop is downsampled at least twice.
+pub fn backdrop_blur_texture_size(width: u32, height: u32) -> (u32, u32) {
+    (width.max(1).div_ceil(2), height.max(1).div_ceil(2))
+}
+
+/// Where a renderer copies, downsamples and blurs a [`BackdropBlur`], shared by every renderer
+/// so they cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropRegion {
+    /// The copied part's left edge, in device pixels: the region is `x0..x1` by `y0..y1`, on the
+    /// downscale's grid and inside the target.
+    pub x0: u32,
+    /// The copied part's top edge.
+    pub y0: u32,
+    /// The copied part's right edge (exclusive).
+    pub x1: u32,
+    /// The copied part's bottom edge (exclusive).
+    pub y1: u32,
+    /// How many target pixels a blur texel covers across: 2, 4, 8 or 16.
+    pub downscale: u32,
+    /// The blur passes' scissor in the blur textures: x, y, width and height.
+    pub scissor: [u32; 4],
+    /// The standard deviation at the blur textures' resolution.
+    pub low_sigma: f32,
+}
+
+impl BackdropRegion {
+    /// The width and height of the copied part.
+    pub fn size(&self) -> (u32, u32) {
+        (self.x1 - self.x0, self.y1 - self.y0)
+    }
+}
+
+impl BackdropBlur {
+    /// How far the backdrop is downsampled before it is blurred.
+    pub fn downscale(&self) -> u32 {
+        let sigma = self.radius.0.max(0.);
+        let mut downscale = 2;
+        while downscale < BACKDROP_MAX_DOWNSCALE
+            && sigma / downscale as f32 > BACKDROP_MAX_LOW_SIGMA
+        {
+            downscale *= 2;
+        }
+        downscale
+    }
+
+    /// What `surface`, a blur, copies and blurs of a `target` (width, height) whose blur
+    /// textures are `blur_texture` (width, height): its visible bounds grown by three standard
+    /// deviations and a blur texel, snapped to the downscale's grid. `None` when none of it is on
+    /// screen.
+    pub fn region(
+        &self,
+        surface: &PaintSurface,
+        target: (u32, u32),
+        blur_texture: (u32, u32),
+    ) -> Option<BackdropRegion> {
+        let visible = surface.bounds.intersect(&surface.content_mask.bounds);
+        if visible.is_empty() {
+            return None;
+        }
+        let (width, height) = target;
+        let sigma = self.radius.0.max(0.);
+        let downscale = self.downscale();
+        let margin = (sigma * 3.).ceil() + downscale as f32;
+        let floor_to = |value: f32| (value.max(0.) as u32) / downscale * downscale;
+        let ceil_to = |value: f32, limit: u32| {
+            ((value.max(0.).ceil() as u32).div_ceil(downscale) * downscale).min(limit)
+        };
+        let x0 = floor_to(visible.origin.x.0 - margin).min(width);
+        let y0 = floor_to(visible.origin.y.0 - margin).min(height);
+        let x1 = ceil_to(visible.right().0 + margin, width);
+        let y1 = ceil_to(visible.bottom().0 + margin, height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let scissor_x = x0 / downscale;
+        let scissor_y = y0 / downscale;
+        let scissor_width = x1
+            .div_ceil(downscale)
+            .min(blur_texture.0)
+            .saturating_sub(scissor_x);
+        let scissor_height = y1
+            .div_ceil(downscale)
+            .min(blur_texture.1)
+            .saturating_sub(scissor_y);
+        if scissor_width == 0 || scissor_height == 0 {
+            return None;
+        }
+        Some(BackdropRegion {
+            x0,
+            y0,
+            x1,
+            y1,
+            downscale,
+            scissor: [scissor_x, scissor_y, scissor_width, scissor_height],
+            low_sigma: sigma / downscale as f32,
+        })
+    }
+}
+
 impl PaintSurfaceSource {
     /// Drawn by the platform under the window, not by the renderer: an effect layer's
     /// cut-out, and a blur over one.
@@ -1669,6 +1777,76 @@ impl PathVertex<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::size;
+
+    fn blur_surface(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+    ) -> (PaintSurface, BackdropBlur) {
+        let blur = BackdropBlur {
+            radius: ScaledPixels(radius),
+            corner_radii: Corners::default(),
+            opacity: 1.,
+            over_layer: false,
+        };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let surface = PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(1000.), ScaledPixels(1000.)),
+                },
+                ..Default::default()
+            },
+            source: PaintSurfaceSource::BackdropBlur(blur),
+            stretch: false,
+        };
+        (surface, blur)
+    }
+
+    #[test]
+    fn a_backdrop_is_downsampled_until_its_sigma_is_small() {
+        let downscale = |radius| blur_surface(0., 0., 10., 10., radius).1.downscale();
+        assert_eq!(downscale(0.), 2);
+        assert_eq!(downscale(6.), 2);
+        assert_eq!(downscale(12.), 4);
+        assert_eq!(downscale(20.), 8);
+        assert_eq!(downscale(500.), BACKDROP_MAX_DOWNSCALE);
+    }
+
+    #[test]
+    fn a_backdrop_region_grows_by_three_sigma_on_the_grid_and_stays_in_the_target() {
+        let target = (400, 300);
+        let blur_texture = backdrop_blur_texture_size(400, 300);
+        let (surface, blur) = blur_surface(100., 50., 40., 30., 6.);
+        let region = blur.region(&surface, target, blur_texture).unwrap();
+        // 3σ = 18 plus a blur texel of 2: 100 - 20 = 80, 140 + 20 = 160.
+        assert_eq!(
+            (region.x0, region.x1, region.y0, region.y1),
+            (80, 160, 30, 100)
+        );
+        assert_eq!(region.downscale, 2);
+        assert_eq!(region.scissor, [40, 15, 40, 35]);
+        assert_eq!(region.low_sigma, 3.);
+
+        // At the target's edge the region is cut to the target.
+        let (surface, blur) = blur_surface(390., -10., 40., 30., 6.);
+        let region = blur.region(&surface, target, blur_texture).unwrap();
+        assert_eq!((region.x1, region.y0), (400, 0));
+
+        // Nothing visible, nothing to blur.
+        let (mut surface, blur) = blur_surface(100., 50., 40., 30., 6.);
+        surface.content_mask.bounds.size = size(ScaledPixels(10.), ScaledPixels(10.));
+        assert!(blur.region(&surface, target, blur_texture).is_none());
+    }
 
     #[test]
     fn shape_transform_inverse_maps_bounds_space_back_to_outline_space() {

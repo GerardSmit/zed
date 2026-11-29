@@ -278,22 +278,6 @@ impl EffectParams {
     }
 }
 
-/// The largest factor a backdrop is downsampled by before it is blurred. The blur textures are
-/// sized for the smallest, 2.
-const BACKDROP_MAX_DOWNSCALE: u32 = 16;
-
-/// A backdrop is downsampled until its standard deviation is at most this many blur texels, which
-/// keeps the Gaussian passes to a dozen taps a side whatever the radius.
-const BACKDROP_MAX_LOW_SIGMA: f32 = 4.0;
-
-fn backdrop_downscale(sigma: f32) -> u32 {
-    let mut downscale = 2;
-    while downscale < BACKDROP_MAX_DOWNSCALE && sigma / downscale as f32 > BACKDROP_MAX_LOW_SIGMA {
-        downscale *= 2;
-    }
-    downscale
-}
-
 /// Window-sized scratch for backdrop blurs: the copy of the frame, and two textures at half its
 /// size the blur passes ping-pong between. 1.5 × the bytes of the largest target that blurred;
 /// created on the first frame that blurs and dropped with the other intermediates on resize.
@@ -3607,8 +3591,7 @@ impl WgpuRenderer {
             height = height.max(textures.copy.height());
         }
         let format = self.surface_config.format;
-        let blur_width = width.div_ceil(2);
-        let blur_height = height.div_ceil(2);
+        let (blur_width, blur_height) = gpui::backdrop_blur_texture_size(width, height);
         let resources = self.resources_mut();
         let create = |label: &str, width: u32, height: u32, usage: wgpu::TextureUsages| {
             let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
@@ -3668,35 +3651,15 @@ impl WgpuRenderer {
             return Ok(None);
         }
 
-        let sigma = blur.radius.0.max(0.);
-        let downscale = backdrop_downscale(sigma);
-        let width = frame_texture.width();
-        let height = frame_texture.height();
-        let margin = (sigma * 3.).ceil() + downscale as f32;
-        let floor_to = |value: f32| (value.max(0.) as u32) / downscale * downscale;
-        let ceil_to = |value: f32, limit: u32| {
-            ((value.max(0.).ceil() as u32).div_ceil(downscale) * downscale).min(limit)
+        let Some(region) = blur.region(
+            surface,
+            (frame_texture.width(), frame_texture.height()),
+            (textures.blur_width, textures.blur_height),
+        ) else {
+            return Ok(None);
         };
-        let x0 = floor_to(visible.origin.x.0 - margin).min(width);
-        let y0 = floor_to(visible.origin.y.0 - margin).min(height);
-        let x1 = ceil_to(visible.right().0 + margin, width);
-        let y1 = ceil_to(visible.bottom().0 + margin, height);
-        if x1 <= x0 || y1 <= y0 {
-            return Ok(None);
-        }
-        let scissor_x = x0 / downscale;
-        let scissor_y = y0 / downscale;
-        let scissor_width = x1
-            .div_ceil(downscale)
-            .min(textures.blur_width)
-            .saturating_sub(scissor_x);
-        let scissor_height = y1
-            .div_ceil(downscale)
-            .min(textures.blur_height)
-            .saturating_sub(scissor_y);
-        if scissor_width == 0 || scissor_height == 0 {
-            return Ok(None);
-        }
+        let gpui::BackdropRegion { x0, y0, x1, y1, downscale, .. } = region;
+        let [scissor_x, scissor_y, scissor_width, scissor_height] = region.scissor;
 
         crate::pass_trace::transfer(crate::pass_trace::Transfer::Other, 1,
             u64::from(x1 - x0) * u64::from(y1 - y0) * 4);
@@ -3737,7 +3700,7 @@ impl WgpuRenderer {
                 size: [(x1 - x0) as f32, (y1 - y0) as f32],
             },
             direction: [0., 0.],
-            sigma: sigma / downscale as f32,
+            sigma: region.low_sigma,
             downscale: downscale as f32,
             blur_size: [textures.blur_width as f32, textures.blur_height as f32],
             opacity: blur.opacity,

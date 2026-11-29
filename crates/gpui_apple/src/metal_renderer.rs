@@ -7,9 +7,9 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentFade, ContentMask, DevicePixels, PaintSurface,
-    PaintSurfaceSource, Path, Point, PrimitiveBatch, ScaledPixels, Scene, SceneDamage, Size, point,
-    size,
+    AtlasTextureId, BackdropBlur, Background, Bounds, ContentFade, ContentMask, DevicePixels,
+    PaintSurface, PaintSurfaceSource, Path, Point, PrimitiveBatch, ScaledPixels, Scene,
+    SceneDamage, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -60,6 +60,18 @@ mod wgsl_shaders {
     include!(concat!(env!("OUT_DIR"), "/wgsl_shaders.rs"));
 }
 
+/// The backdrop blur's passes, which `gpui_shader_build` translates from `gpui_wgpu`'s WGSL into
+/// a library of their own.
+#[cfg(not(feature = "runtime_shaders"))]
+const WGSL_PASSES_METALLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/wgsl_passes.metallib"));
+#[cfg(feature = "runtime_shaders")]
+const WGSL_PASSES_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/wgsl_passes.metal"));
+
+mod wgsl_passes {
+    include!(concat!(env!("OUT_DIR"), "/wgsl_passes.rs"));
+}
+
 /// WGSL's `GlobalParams`, which every shader translated from WGSL reads.
 #[repr(C)]
 struct WgslGlobalParams {
@@ -70,6 +82,28 @@ struct WgslGlobalParams {
 
 const _: () = assert!(mem::size_of::<WgslGlobalParams>() == wgsl_shaders::GLOBALS_SIZE);
 const _: () = assert!(mem::size_of::<gpui::Shape>() == wgsl_shaders::SHAPES_INSTANCE_STRIDE);
+const _: () = assert!(mem::size_of::<BackdropParams>() == wgsl_passes::PASS_PARAMS_SIZE);
+const _: () = assert!(wgsl_passes::PASS_GLOBALS_SIZE == wgsl_shaders::GLOBALS_SIZE);
+
+/// WGSL's `BackdropParams`, the uniform block every backdrop pass reads.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct BackdropParams {
+    bounds: [f32; 4],
+    content_mask: [f32; 4],
+    content_fade: [f32; 4],
+    /// Top left, top right, bottom right, bottom left.
+    corner_radii: [f32; 4],
+    /// The copied part of the target, in device pixels.
+    region: [f32; 4],
+    direction: [f32; 2],
+    /// The standard deviation at the blur textures' resolution.
+    sigma: f32,
+    downscale: f32,
+    blur_size: [f32; 2],
+    opacity: f32,
+    _pad: f32,
+}
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
@@ -192,6 +226,69 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<metal::Texture>,
+    backdrop_pipelines: BackdropPipelines,
+    /// The backdrop blur's textures, made on the first blur. See [`BackdropTextures`].
+    backdrop_textures: Option<BackdropTextures>,
+}
+
+/// The backdrop blur's pipelines, translated from `gpui_wgpu`'s WGSL (`gpui_shader_build`'s
+/// `BACKDROP_PASSES`).
+struct BackdropPipelines {
+    downsample: metal::RenderPipelineState,
+    blur: metal::RenderPipelineState,
+    composite: metal::RenderPipelineState,
+    /// Bilinear and clamped to the edge, as WGPU's; the shaders clamp every read to the region.
+    sampler: metal::SamplerState,
+}
+
+impl BackdropPipelines {
+    fn new(device: &metal::DeviceRef, library: &metal::LibraryRef) -> Self {
+        let sampler = metal::SamplerDescriptor::new();
+        sampler.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
+        sampler.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
+        sampler.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
+        sampler.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
+        Self {
+            downsample: build_backdrop_pass_pipeline_state(
+                device,
+                library,
+                "backdrop_downsample",
+                wgsl_passes::BACKDROP_DOWNSAMPLE_VERTEX_ENTRY_POINT,
+                wgsl_passes::BACKDROP_DOWNSAMPLE_FRAGMENT_ENTRY_POINT,
+            ),
+            blur: build_backdrop_pass_pipeline_state(
+                device,
+                library,
+                "backdrop_blur",
+                wgsl_passes::BACKDROP_BLUR_VERTEX_ENTRY_POINT,
+                wgsl_passes::BACKDROP_BLUR_FRAGMENT_ENTRY_POINT,
+            ),
+            composite: build_pipeline_state(
+                device,
+                library,
+                "backdrop_composite",
+                wgsl_passes::BACKDROP_COMPOSITE_VERTEX_ENTRY_POINT,
+                wgsl_passes::BACKDROP_COMPOSITE_FRAGMENT_ENTRY_POINT,
+                MTLPixelFormat::BGRA8Unorm,
+                false,
+            ),
+            sampler: device.new_sampler(&sampler),
+        }
+    }
+}
+
+/// The backdrop blur's copy of its target and the two textures its passes ping-pong between, at
+/// half the copy's size (`gpui::backdrop_blur_texture_size`): 1.5 × the target's bytes, about
+/// 12 MB for a 1440p window. Made on the first blur, grown to the largest target blurred since,
+/// dropped when the drawable's size changes.
+struct BackdropTextures {
+    width: u32,
+    height: u32,
+    blur_width: u32,
+    blur_height: u32,
+    copy: metal::Texture,
+    blur_a: metal::Texture,
+    blur_b: metal::Texture,
 }
 
 struct CachedLayerTexture {
@@ -294,6 +391,15 @@ impl MetalRenderer {
         let wgsl_library = device
             .new_library_with_data(WGSL_SHADERS_METALLIB)
             .expect("error building the metal library translated from WGSL");
+        #[cfg(feature = "runtime_shaders")]
+        let passes_library = device
+            .new_library_with_source(WGSL_PASSES_SOURCE_FILE, &metal::CompileOptions::new())
+            .expect("error building the backdrop passes translated from WGSL");
+        #[cfg(not(feature = "runtime_shaders"))]
+        let passes_library = device
+            .new_library_with_data(WGSL_PASSES_METALLIB)
+            .expect("error building the backdrop passes translated from WGSL");
+        let backdrop_pipelines = BackdropPipelines::new(&device, &passes_library);
 
         fn to_float2_bits(point: PointF) -> u64 {
             let mut output = point.y.to_bits() as u64;
@@ -485,7 +591,16 @@ impl MetalRenderer {
             cached_layers: HashMap::new(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
+            backdrop_pipelines,
+            backdrop_textures: None,
         }
+    }
+
+    /// Whether this renderer draws `PaintSurfaceSource::BackdropBlur` live. Every frame is drawn
+    /// into the retained frame (or a layer's texture) and copied to the drawable afterwards, so
+    /// the blur reads a texture of its own and the layer can stay `framebufferOnly`.
+    pub fn supports_backdrop_blur(&self) -> bool {
+        true
     }
 
     pub fn layer(&self) -> Option<&metal::MetalLayerRef> {
@@ -527,6 +642,12 @@ impl MetalRenderer {
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        if self.backdrop_textures.as_ref().is_some_and(|textures| {
+            textures.width != size.width.0.max(1) as u32
+                || textures.height != size.height.0.max(1) as u32
+        }) {
+            self.backdrop_textures = None;
+        }
         if self.retained_frame.as_ref().is_some_and(|texture| {
             texture.width() != size.width.0.max(0) as u64
                 || texture.height() != size.height.0.max(0) as u64
@@ -1114,13 +1235,47 @@ impl MetalRenderer {
                             viewport_size,
                             command_encoder,
                         ),
-                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
-                        instance_bindings,
-                        viewport_size,
-                        command_encoder,
-                    ),
+                    PrimitiveBatch::Surfaces(range) => {
+                        let surfaces = &scene.surfaces[range.clone()];
+                        let mut start = 0;
+                        for (index, surface) in surfaces.iter().enumerate() {
+                            let PaintSurfaceSource::BackdropBlur(blur) = &surface.source else {
+                                continue;
+                            };
+                            // Over an effect layer's cut-out the platform layer blurs.
+                            if blur.over_layer {
+                                continue;
+                            }
+                            self.draw_surfaces(
+                                &surfaces[start..index],
+                                range.start + start,
+                                instance_bindings,
+                                viewport_size,
+                                command_encoder,
+                            );
+                            start = index + 1;
+                            // The blur reads what the target holds so far, outside this pass.
+                            command_encoder.end_encoding();
+                            let params = self.blur_backdrop(command_buffer, texture, surface, blur);
+                            command_encoder = new_command_encoder_for_texture(
+                                command_buffer,
+                                texture,
+                                viewport_size,
+                                None,
+                            );
+                            command_encoder.set_scissor_rect(scissor);
+                            if let Some(params) = params {
+                                self.composite_backdrop(&params, viewport_size, command_encoder);
+                            }
+                        }
+                        self.draw_surfaces(
+                            &surfaces[start..],
+                            range.start + start,
+                            instance_bindings,
+                            viewport_size,
+                            command_encoder,
+                        )
+                    }
                     PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
                 }
             }
@@ -1622,6 +1777,192 @@ impl MetalRenderer {
         );
     }
 
+    /// Blurs what `target` holds under `surface` so far, as `gpui_wgpu`'s `blur_backdrop` does:
+    /// copies the region ([`BackdropBlur::region`]) out of the target, downsamples it into blur
+    /// texture A, and blurs it A → B horizontally and B → A vertically. Returns the params
+    /// [`Self::composite_backdrop`] draws A with, or `None` when none of the surface is on
+    /// screen. The frame is drawn whole while it has a blur (`scene_damage` makes its damage
+    /// full), so the copy never holds a stale part of the region.
+    fn blur_backdrop(
+        &mut self,
+        command_buffer: &metal::CommandBufferRef,
+        target: &metal::TextureRef,
+        surface: &PaintSurface,
+        blur: &BackdropBlur,
+    ) -> Option<BackdropParams> {
+        let (width, height) = (target.width() as u32, target.height() as u32);
+        self.ensure_backdrop_textures(width, height);
+        let textures = self.backdrop_textures.as_ref()?;
+        let region = blur.region(
+            surface,
+            (width, height),
+            (textures.blur_width, textures.blur_height),
+        )?;
+        let gpui::BackdropRegion {
+            x0,
+            y0,
+            x1,
+            y1,
+            downscale,
+            ..
+        } = region;
+
+        let origin = metal::MTLOrigin {
+            x: x0 as u64,
+            y: y0 as u64,
+            z: 0,
+        };
+        let blit = command_buffer.new_blit_command_encoder();
+        blit.copy_from_texture(
+            target,
+            0,
+            0,
+            origin,
+            metal::MTLSize {
+                width: (x1 - x0) as u64,
+                height: (y1 - y0) as u64,
+                depth: 1,
+            },
+            &textures.copy,
+            0,
+            0,
+            origin,
+        );
+        blit.end_encoding();
+
+        let fade = surface.content_mask.fade;
+        let radii = blur.corner_radii;
+        let bounds = |bounds: Bounds<ScaledPixels>| {
+            [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ]
+        };
+        let params = BackdropParams {
+            bounds: bounds(surface.bounds),
+            content_mask: bounds(surface.content_mask.bounds),
+            content_fade: [fade.top.0, fade.top_len.0, fade.bottom.0, fade.bottom_len.0],
+            corner_radii: [
+                radii.top_left.0,
+                radii.top_right.0,
+                radii.bottom_right.0,
+                radii.bottom_left.0,
+            ],
+            region: [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32],
+            direction: [0., 0.],
+            sigma: region.low_sigma,
+            downscale: downscale as f32,
+            blur_size: [textures.blur_width as f32, textures.blur_height as f32],
+            opacity: blur.opacity,
+            _pad: 0.,
+        };
+        let [scissor_x, scissor_y, scissor_width, scissor_height] = region.scissor;
+        let scissor = metal::MTLScissorRect {
+            x: scissor_x as u64,
+            y: scissor_y as u64,
+            width: scissor_width as u64,
+            height: scissor_height as u64,
+        };
+        let blur_size = size(
+            DevicePixels(textures.blur_width as i32),
+            DevicePixels(textures.blur_height as i32),
+        );
+        let pipelines = &self.backdrop_pipelines;
+        for (pipeline, params, source, destination) in [
+            (
+                &pipelines.downsample,
+                params,
+                &textures.copy,
+                &textures.blur_a,
+            ),
+            (
+                &pipelines.blur,
+                BackdropParams {
+                    direction: [1., 0.],
+                    ..params
+                },
+                &textures.blur_a,
+                &textures.blur_b,
+            ),
+            (
+                &pipelines.blur,
+                BackdropParams {
+                    direction: [0., 1.],
+                    ..params
+                },
+                &textures.blur_b,
+                &textures.blur_a,
+            ),
+        ] {
+            let encoder =
+                new_command_encoder_for_texture(command_buffer, destination, blur_size, None);
+            encoder.set_scissor_rect(scissor);
+            encoder.set_render_pipeline_state(pipeline);
+            bind_backdrop_inputs(encoder, &params, source, &pipelines.sampler, blur_size);
+            encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            encoder.end_encoding();
+        }
+        Some(params)
+    }
+
+    /// Draws the blur [`Self::blur_backdrop`] left in blur texture A through the surface's
+    /// corners, content mask, fade and opacity.
+    fn composite_backdrop(
+        &self,
+        params: &BackdropParams,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        let Some(textures) = &self.backdrop_textures else {
+            return;
+        };
+        command_encoder.set_render_pipeline_state(&self.backdrop_pipelines.composite);
+        bind_backdrop_inputs(
+            command_encoder,
+            params,
+            &textures.blur_a,
+            &self.backdrop_pipelines.sampler,
+            viewport_size,
+        );
+        command_encoder.draw_primitives(metal::MTLPrimitiveType::TriangleStrip, 0, 4);
+    }
+
+    /// Makes [`Self::backdrop_textures`] fit a `width` × `height` target, growing them to the
+    /// largest target blurred since they were made.
+    fn ensure_backdrop_textures(&mut self, width: u32, height: u32) {
+        let (mut width, mut height) = (width.max(1), height.max(1));
+        if let Some(textures) = &self.backdrop_textures {
+            if textures.width >= width && textures.height >= height {
+                return;
+            }
+            width = width.max(textures.width);
+            height = height.max(textures.height);
+        }
+        let (blur_width, blur_height) = gpui::backdrop_blur_texture_size(width, height);
+        let texture = |width: u32, height: u32, usage: metal::MTLTextureUsage| {
+            let descriptor = metal::TextureDescriptor::new();
+            descriptor.set_width(width as u64);
+            descriptor.set_height(height as u64);
+            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            descriptor.set_usage(usage);
+            self.device.new_texture(&descriptor)
+        };
+        let blur_usage = metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead;
+        let textures = BackdropTextures {
+            width,
+            height,
+            blur_width,
+            blur_height,
+            copy: texture(width, height, metal::MTLTextureUsage::ShaderRead),
+            blur_a: texture(blur_width, blur_height, blur_usage),
+            blur_b: texture(blur_width, blur_height, blur_usage),
+        };
+        self.backdrop_textures = Some(textures);
+    }
+
     fn draw_surfaces(
         &mut self,
         surfaces: &[PaintSurface],
@@ -1705,6 +2046,7 @@ impl MetalRenderer {
                     );
                     video_textures = Some((y_texture, cb_cr_texture));
                 }
+                // `draw_primitives_to_texture` draws backdrop blurs; Metal has no effects.
                 PaintSurfaceSource::BackdropBlur(_) | PaintSurfaceSource::Effect(_) => continue,
                 PaintSurfaceSource::Layer(id) => {
                     let Some(layer) = self.cached_layers.get(&id.0) else {
@@ -1851,6 +2193,67 @@ fn bind_wgsl_inputs(
         mem::size_of_val(&buffer_sizes) as u64,
         buffer_sizes_pointer,
     );
+}
+
+/// Binds what a backdrop pass reads, to both stages: the WGSL globals, with straight alpha, the
+/// pass's params, the texture it reads and its sampler.
+fn bind_backdrop_inputs(
+    command_encoder: &metal::RenderCommandEncoderRef,
+    params: &BackdropParams,
+    source: &metal::TextureRef,
+    sampler: &metal::SamplerStateRef,
+    viewport_size: Size<DevicePixels>,
+) {
+    let globals = WgslGlobalParams {
+        viewport_size: [viewport_size.width.0 as f32, viewport_size.height.0 as f32],
+        premultiplied_alpha: 0,
+        pad: 0,
+    };
+    let globals_pointer = &globals as *const WgslGlobalParams as *const c_void;
+    let params_pointer = params as *const BackdropParams as *const c_void;
+    for (index, length, pointer) in [
+        (
+            wgsl_passes::PASS_GLOBALS_BUFFER_INDEX,
+            mem::size_of_val(&globals) as u64,
+            globals_pointer,
+        ),
+        (
+            wgsl_passes::PASS_PARAMS_BUFFER_INDEX,
+            mem::size_of::<BackdropParams>() as u64,
+            params_pointer,
+        ),
+    ] {
+        command_encoder.set_vertex_bytes(index, length, pointer);
+        command_encoder.set_fragment_bytes(index, length, pointer);
+    }
+    command_encoder.set_fragment_texture(wgsl_passes::PASS_TEXTURE_INDEX, Some(source));
+    command_encoder.set_fragment_sampler_state(wgsl_passes::PASS_SAMPLER_INDEX, Some(sampler));
+}
+
+/// A backdrop pass's pipeline: it replaces what its blur texture holds, so it does not blend.
+fn build_backdrop_pass_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function(vertex_fn_name, None)
+        .expect("error locating vertex function");
+    let fragment_fn = library
+        .get_function(fragment_fn_name, None)
+        .expect("error locating fragment function");
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label(label);
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.set_blending_enabled(false);
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
 }
 
 fn build_pipeline_state(

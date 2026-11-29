@@ -881,6 +881,28 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Draws a scene split across the GPUI surfaces of the window's composition tree, each
+    /// part onto its own platform layer. Only called while the window composes around a
+    /// visible native surface (see [`crate::Window::enable_window_composition`]).
+    ///
+    /// Platforms without composition draw the whole scene on their one surface.
+    fn draw_composed(&self, scene: crate::ComposedScene<'_>) {
+        self.draw(scene.scene());
+    }
+    /// Prepares the window to present several ordered surfaces. Platforms without
+    /// composition return an error, and the window keeps its single-surface path.
+    fn enable_window_composition(&self) -> Result<()> {
+        crate::composition::unsupported("window composition")
+    }
+    /// Creates a platform slot for native content (on Windows an `IDCompositionVisual`).
+    fn create_native_surface(&self) -> Result<Rc<dyn crate::PlatformSurfaceAttachment>> {
+        crate::composition::unsupported("native composition surfaces")
+    }
+    /// Applies the parent relationships and bottom-to-top sibling order of the window's
+    /// composition tree, with each native surface's geometry.
+    fn set_composition_order(&self, _surfaces: &[crate::PlatformCompositionSurface]) -> Result<()> {
+        crate::composition::unsupported("composition surface ordering")
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

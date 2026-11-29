@@ -11,12 +11,17 @@ fn main() {
         allow(unused_variables)
     )]
     let wgsl_shaders = wgsl_translation::translate_wgsl_shaders();
+    #[cfg_attr(
+        not(all(target_os = "windows", not(debug_assertions))),
+        allow(unused_variables)
+    )]
+    let wgsl_passes = wgsl_translation::translate_backdrop_passes();
 
     #[cfg(target_os = "windows")]
     {
         // Compile HLSL shaders
         #[cfg(not(debug_assertions))]
-        compile_shaders(&wgsl_shaders);
+        compile_shaders(&wgsl_shaders, &wgsl_passes);
     }
 }
 
@@ -25,6 +30,11 @@ mod wgsl_translation {
 
     use gpui_shader_build::{SHAPES, Target, Translation, translate};
 
+    // Read only by `compile_shaders`, which exists in Windows release builds.
+    #[cfg_attr(
+        not(all(target_os = "windows", not(debug_assertions))),
+        allow(dead_code)
+    )]
     pub struct WgslShaders {
         pub source_path: PathBuf,
         pub translation: Translation,
@@ -56,6 +66,40 @@ mod wgsl_translation {
             translation,
         }
     }
+
+    // Read only by `compile_shaders`, which exists in Windows release builds.
+    #[cfg_attr(
+        not(all(target_os = "windows", not(debug_assertions))),
+        allow(dead_code)
+    )]
+    pub struct WgslPasses {
+        pub source_path: PathBuf,
+        pub translation: gpui_shader_build::PassTranslation,
+    }
+
+    /// Writes the HLSL translation of the backdrop blur's passes, and their binding registers and
+    /// entry points, to `OUT_DIR` as `wgsl_passes.hlsl` and `wgsl_passes.rs`.
+    pub fn translate_backdrop_passes() -> WgslPasses {
+        let translation = match gpui_shader_build::translate_passes(
+            Target::Direct3D11,
+            &gpui_shader_build::BACKDROP_PASSES,
+        ) {
+            Ok(translation) => translation,
+            Err(error) => {
+                println!("cargo::error=WGSL backdrop pass translation failed:
+{error}");
+                process::exit(1);
+            }
+        };
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let source_path = out_dir.join("wgsl_passes.hlsl");
+        fs::write(&source_path, &translation.source).unwrap();
+        fs::write(out_dir.join("wgsl_passes.rs"), translation.rust_constants()).unwrap();
+        WgslPasses {
+            source_path,
+            translation,
+        }
+    }
 }
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
@@ -67,9 +111,9 @@ mod shader_compilation {
         process::{self, Command},
     };
 
-    use crate::wgsl_translation::WgslShaders;
+    use crate::wgsl_translation::{WgslPasses, WgslShaders};
 
-    pub fn compile_shaders(wgsl_shaders: &WgslShaders) {
+    pub fn compile_shaders(wgsl_shaders: &WgslShaders, wgsl_passes: &WgslPasses) {
         let shader_path =
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
         let out_dir = std::env::var("OUT_DIR").unwrap();
@@ -133,6 +177,28 @@ mod shader_compilation {
                     &output_file,
                     &const_name,
                     wgsl_shader_path,
+                    target,
+                );
+                generate_rust_binding(&const_name, &output_file, &rust_binding_path);
+            }
+        }
+
+        // The backdrop passes share a vertex entry point; each pass gets its own copy of it.
+        let wgsl_pass_path = wgsl_passes.source_path.to_str().unwrap();
+        for translated in &wgsl_passes.translation.passes {
+            let name = translated.pass.name;
+            for (entry_point, target, stage) in [
+                (&translated.vertex_entry_point, "vs_5_0", "VERTEX"),
+                (&translated.fragment_entry_point, "ps_5_0", "FRAGMENT"),
+            ] {
+                let output_file = format!("{out_dir}/{name}_{stage}.h");
+                let const_name = format!("{name}_{stage}_BYTES");
+                compile_shader_impl(
+                    &fxc_path,
+                    entry_point,
+                    &output_file,
+                    &const_name,
+                    wgsl_pass_path,
                     target,
                 );
                 generate_rust_binding(&const_name, &output_file, &rust_binding_path);

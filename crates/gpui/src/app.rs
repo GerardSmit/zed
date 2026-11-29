@@ -1087,6 +1087,21 @@ impl App {
         result
     }
 
+    /// `update_entity` for a callback behind `dyn`: compiled once per entity type instead of once
+    /// per closure. For the per-call-site wrappers (`Context::listener`) that are instantiated
+    /// for every closure in an app.
+    pub(crate) fn update_entity_dyn<T: 'static>(
+        &mut self,
+        handle: &Entity<T>,
+        update: &mut dyn FnMut(&mut T, &mut Context<T>),
+    ) {
+        self.start_update();
+        let mut entity = self.entities.lease(handle);
+        update(&mut entity, &mut Context::new_context(self, handle.downgrade()));
+        self.entities.end_lease(entity);
+        self.finish_update();
+    }
+
     pub(crate) fn start_update(&mut self) {
         self.pending_updates += 1;
     }
@@ -2849,15 +2864,17 @@ impl AppContext for App {
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R {
-        self.update(|cx| {
-            let mut entity = cx.entities.lease(handle);
-            let result = update(
-                &mut entity,
-                &mut Context::new_context(cx, handle.downgrade()),
-            );
-            cx.entities.end_lease(entity);
-            result
-        })
+        // `self.update(|cx| …)` spelled out: through it, every caller's closure also compiled
+        // its own `App::update` and an inner closure, two functions per call site.
+        self.start_update();
+        let mut entity = self.entities.lease(handle);
+        let result = update(
+            &mut entity,
+            &mut Context::new_context(self, handle.downgrade()),
+        );
+        self.entities.end_lease(entity);
+        self.finish_update();
+        result
     }
 
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>

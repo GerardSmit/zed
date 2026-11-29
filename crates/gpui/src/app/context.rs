@@ -255,7 +255,12 @@ impl<'a, T: 'static> Context<'a, T> {
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
         let view = self.entity().downgrade();
         move |e: &E, window: &mut Window, cx: &mut App| {
-            view.update(cx, |view, cx| f(view, e, window, cx)).ok();
+            // `view.update(cx, …)` without its generic layers: each listener in an app is its own
+            // closure type, and through `WeakEntity::update` and `update_entity` every one of
+            // them compiled five more functions. The lease is generic over `T` only.
+            if let Some(view) = view.upgrade() {
+                cx.update_entity_dyn(&view, &mut |view, cx| f(view, e, window, cx));
+            }
         }
     }
 

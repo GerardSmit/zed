@@ -1027,6 +1027,32 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
+        self.state
+            .renderer
+            .borrow_mut()
+            .draw_composed(scene, self.state.background_appearance.get())
+            .log_err();
+    }
+
+    fn enable_window_composition(&self) -> anyhow::Result<()> {
+        self.state.renderer.borrow().enable_window_composition()
+    }
+
+    fn create_native_surface(&self) -> anyhow::Result<Rc<dyn gpui::PlatformSurfaceAttachment>> {
+        self.state.renderer.borrow_mut().create_native_surface()
+    }
+
+    fn set_composition_order(
+        &self,
+        surfaces: &[gpui::PlatformCompositionSurface],
+    ) -> anyhow::Result<()> {
+        self.state
+            .renderer
+            .borrow_mut()
+            .set_composition_order(surfaces)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state
@@ -1037,6 +1063,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
+    }
+
+    fn supports_backdrop_blur(&self) -> bool {
+        self.state.renderer.borrow().supports_backdrop_blur()
     }
 
     fn get_raw_handle(&self) -> HWND {

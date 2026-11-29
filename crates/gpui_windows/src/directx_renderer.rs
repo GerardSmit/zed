@@ -26,6 +26,11 @@ use crate::directx_renderer::shader_resources::{
 use crate::*;
 use gpui::*;
 
+/// Window composition (native surfaces between GPUI's base and overlay scenes). A child
+/// module so it reaches the renderer's private state; inert until a window enables it.
+#[path = "directx_composition.rs"]
+mod composition;
+
 /// Binding registers and entry points of the shaders `gpui_shader_build` translates from
 /// `gpui_wgpu`'s WGSL.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -60,6 +65,8 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Window composition state; empty unless the window composes native surfaces.
+    composition: composition::DirectXComposition,
     font_info: &'static FontInfo,
 
     width: u32,
@@ -89,6 +96,9 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// The backdrop blur's textures, made on the first blur. See [`BackdropTextures`].
+    backdrop_textures: Option<BackdropTextures>,
 }
 
 /// Direct3D objects
@@ -146,6 +156,8 @@ struct DirectXRenderPipelines {
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
     surface_pipeline: PipelineState<SurfaceSprite>,
+    /// The backdrop blur's passes; absent below feature level 11_0, like `shape_pipeline`.
+    backdrop: Option<BackdropPipelines>,
 }
 
 /// One instance for the surface pipeline; mirrors the HLSL `SurfaceSprite` (two `Bounds`, a
@@ -297,6 +309,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            composition: Default::default(),
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
@@ -313,11 +326,18 @@ impl DirectXRenderer {
             #[cfg(test)]
             uploaded_primitive_bytes: 0,
             skip_draws: false,
+            backdrop_textures: None,
         })
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// Whether this renderer draws `PaintSurfaceSource::BackdropBlur` live: from feature level
+    /// 11_0, which runs the shader-model-5.0 passes translated from WGSL.
+    pub(crate) fn supports_backdrop_blur(&self) -> bool {
+        self.pipelines.backdrop.is_some()
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], damage: SceneDamage) -> Result<()> {
@@ -410,6 +430,7 @@ impl DirectXRenderer {
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
         self.last_background_appearance = None;
+        self.backdrop_textures = None;
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -421,6 +442,7 @@ impl DirectXRenderer {
             }
 
             self.resources.take();
+            composition::release(self);
             // Layer textures belong to the lost device; drop them so they're recreated fresh.
             self.layers.clear();
             if let Some(devices) = &self.devices {
@@ -474,6 +496,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        composition::recreate(self).context("Recreating window composition")?;
         self.skip_draws = true;
         Ok(())
     }
@@ -487,6 +510,11 @@ impl DirectXRenderer {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
+        }
+        // The base swap chain of a split frame holds no overlay content: redraw it in full.
+        if self.composition.split_drawn {
+            self.composition.split_drawn = false;
+            self.last_background_appearance = None;
         }
 
         let remote_surfaces = crate::remote_surface::take_surfaces();
@@ -700,7 +728,9 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surface_batch(&scene.surfaces[range], render_target_view, damage)
+                }
             }
             .with_context(|| {
                 format!(
@@ -948,6 +978,7 @@ impl DirectXRenderer {
         self.width = width;
         self.height = height;
         self.last_background_appearance = None;
+        self.backdrop_textures = None;
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -981,6 +1012,7 @@ impl DirectXRenderer {
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
         }
 
+        composition::resize(self)?;
         Ok(())
     }
 
@@ -1383,6 +1415,253 @@ impl DirectXRenderer {
         )
     }
 
+    /// Draws a batch of surfaces in order: backdrop blurs with [`Self::draw_backdrop_blur`], the
+    /// rest with [`Self::draw_surfaces`].
+    fn draw_surface_batch(
+        &mut self,
+        surfaces: &[PaintSurface],
+        render_target_view: &Option<ID3D11RenderTargetView>,
+        damage: SceneDamage,
+    ) -> Result<()> {
+        let mut start = 0;
+        for (index, surface) in surfaces.iter().enumerate() {
+            let PaintSurfaceSource::BackdropBlur(blur) = &surface.source else {
+                continue;
+            };
+            // Over an effect layer's cut-out the platform layer blurs; no renderer draws it.
+            if blur.over_layer {
+                continue;
+            }
+            self.draw_surfaces(&surfaces[start..index])?;
+            start = index + 1;
+            self.draw_backdrop_blur(surface, blur, render_target_view, damage)?;
+        }
+        self.draw_surfaces(&surfaces[start..])
+    }
+
+    /// Blurs what `render_target_view` holds under `surface` so far and draws it through the
+    /// surface's corners, as `gpui_wgpu`'s `blur_backdrop` does: copy the region
+    /// ([`BackdropBlur::region`]) out of the target, downsample it into blur texture A, blur it
+    /// A → B horizontally and B → A vertically, then composite A into the target. The frame is
+    /// drawn whole while it has a blur (`scene_damage` makes its damage full), so the copy never
+    /// holds a stale part of the region. Inside a cached layer the target is the layer's texture.
+    fn draw_backdrop_blur(
+        &mut self,
+        surface: &PaintSurface,
+        blur: &BackdropBlur,
+        render_target_view: &Option<ID3D11RenderTargetView>,
+        damage: SceneDamage,
+    ) -> Result<()> {
+        if self.pipelines.backdrop.is_none() {
+            return Ok(());
+        }
+        let Some(target_view) = render_target_view.as_ref() else {
+            return Ok(());
+        };
+        let devices = self.devices.clone().context("devices missing")?;
+        let target: ID3D11Texture2D = unsafe { target_view.GetResource() }?.cast()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { target.GetDesc(&mut desc) };
+        if desc.SampleDesc.Count != 1 {
+            return Ok(());
+        }
+        self.ensure_backdrop_textures(&devices.device, desc.Width, desc.Height, desc.Format)?;
+        let textures = self
+            .backdrop_textures
+            .as_ref()
+            .context("backdrop textures missing")?;
+        let pipelines = self
+            .pipelines
+            .backdrop
+            .as_ref()
+            .context("backdrop pipelines missing")?;
+        let Some(region) = blur.region(
+            surface,
+            (desc.Width, desc.Height),
+            (textures.blur_width, textures.blur_height),
+        ) else {
+            return Ok(());
+        };
+        let viewport = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .viewport;
+        let target_scissor = device_rect(
+            damage
+                .pixel_bounds(size(
+                    DevicePixels(viewport.Width as i32),
+                    DevicePixels(viewport.Height as i32),
+                ))
+                .context("backdrop target damage missing")?,
+        );
+
+        let gpui::BackdropRegion {
+            x0,
+            y0,
+            x1,
+            y1,
+            downscale,
+            ..
+        } = region;
+        let [scissor_x, scissor_y, scissor_width, scissor_height] = region.scissor;
+        let pass_scissor = RECT {
+            left: scissor_x as i32,
+            top: scissor_y as i32,
+            right: (scissor_x + scissor_width) as i32,
+            bottom: (scissor_y + scissor_height) as i32,
+        };
+        let pass_viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: textures.blur_width as f32,
+            Height: textures.blur_height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let fade = surface.content_mask.fade;
+        let radii = blur.corner_radii;
+        let bounds = |bounds: Bounds<ScaledPixels>| {
+            [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ]
+        };
+        let params = BackdropParams {
+            bounds: bounds(surface.bounds),
+            content_mask: bounds(surface.content_mask.bounds),
+            content_fade: [fade.top.0, fade.top_len.0, fade.bottom.0, fade.bottom_len.0],
+            corner_radii: [
+                radii.top_left.0,
+                radii.top_right.0,
+                radii.bottom_right.0,
+                radii.bottom_left.0,
+            ],
+            region: [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32],
+            direction: [0.0, 0.0],
+            sigma: region.low_sigma,
+            downscale: downscale as f32,
+            blur_size: [textures.blur_width as f32, textures.blur_height as f32],
+            opacity: blur.opacity,
+            _pad: 0.0,
+        };
+
+        let context = &devices.device_context;
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.CopySubresourceRegion(
+                &textures.copy,
+                0,
+                x0,
+                y0,
+                0,
+                &target,
+                0,
+                Some(&D3D11_BOX {
+                    left: x0,
+                    top: y0,
+                    front: 0,
+                    right: x1,
+                    bottom: y1,
+                    back: 1,
+                }),
+            );
+            context.RSSetViewports(Some(slice::from_ref(&pass_viewport)));
+            context.RSSetScissorRects(Some(slice::from_ref(&pass_scissor)));
+        }
+        let pass = |fragment: &ID3D11PixelShader,
+                    params: BackdropParams,
+                    source: &Option<ID3D11ShaderResourceView>,
+                    target: &Option<ID3D11RenderTargetView>| {
+            unsafe { context.OMSetRenderTargets(Some(slice::from_ref(target)), None) };
+            draw_backdrop_pass(
+                context,
+                &self.globals,
+                pipelines,
+                BackdropDraw {
+                    vertex: &pipelines.pass_vertex,
+                    fragment,
+                    params,
+                    source,
+                    viewport: &pass_viewport,
+                    topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    vertex_count: 3,
+                    blend_state: &pipelines.pass_blend_state,
+                },
+            )
+        };
+        pass(
+            &pipelines.downsample,
+            params,
+            &textures.copy_view,
+            &textures.blur_a.rtv,
+        )?;
+        pass(
+            &pipelines.blur,
+            BackdropParams {
+                direction: [1.0, 0.0],
+                ..params
+            },
+            &textures.blur_a.srv,
+            &textures.blur_b.rtv,
+        )?;
+        pass(
+            &pipelines.blur,
+            BackdropParams {
+                direction: [0.0, 1.0],
+                ..params
+            },
+            &textures.blur_b.srv,
+            &textures.blur_a.rtv,
+        )?;
+
+        unsafe {
+            context.OMSetRenderTargets(Some(slice::from_ref(render_target_view)), None);
+            context.RSSetScissorRects(Some(slice::from_ref(&target_scissor)));
+        }
+        self.update_viewport(&viewport)?;
+        draw_backdrop_pass(
+            context,
+            &self.globals,
+            pipelines,
+            BackdropDraw {
+                vertex: &pipelines.composite_vertex,
+                fragment: &pipelines.composite,
+                params,
+                source: &textures.blur_a.srv,
+                viewport: &viewport,
+                topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                vertex_count: 4,
+                blend_state: &pipelines.composite_blend_state,
+            },
+        )
+    }
+
+    /// Makes [`Self::backdrop_textures`] fit a `width` × `height` target of `format`, growing them
+    /// to the largest target blurred since they were made.
+    fn ensure_backdrop_textures(
+        &mut self,
+        device: &ID3D11Device,
+        mut width: u32,
+        mut height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<()> {
+        if let Some(textures) = &self.backdrop_textures
+            && textures.format == format
+        {
+            if textures.width >= width && textures.height >= height {
+                return Ok(());
+            }
+            width = width.max(textures.width);
+            height = height.max(textures.height);
+        }
+        self.backdrop_textures = None;
+        self.backdrop_textures = Some(BackdropTextures::new(device, width, height, format)?);
+        Ok(())
+    }
+
     /// Composite cached view layers: for each `PaintSurface` whose source is a layer, draw its
     /// offscreen texture stretched to the surface bounds via the surface pipeline (the same path
     /// remote-window frames use). Runs in the main pass, so the back buffer + main viewport are
@@ -1397,7 +1676,7 @@ impl DirectXRenderer {
         for surface in surfaces {
             let layer_id = match &surface.source {
                 PaintSurfaceSource::Layer(layer_id) => *layer_id,
-                // DirectX does not read its target back; `Style` falls back to the static backdrop.
+                // `draw_surface_batch` draws backdrop blurs; DirectX has no effects.
                 _ => continue,
             };
             let Some((srv, tex_w, tex_h)) = self
@@ -1730,7 +2009,8 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
-        let shape_pipeline = if unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+        let feature_level_11 = unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0;
+        let shape_pipeline = if feature_level_11 {
             Some(PipelineState::new_wgsl(
                 device,
                 "shape_pipeline",
@@ -1802,8 +2082,265 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
             surface_pipeline,
+            backdrop: if feature_level_11 {
+                Some(BackdropPipelines::new(device)?)
+            } else {
+                None
+            },
         })
     }
+}
+
+/// The backdrop blur's shaders, translated from `gpui_wgpu`'s WGSL (`gpui_shader_build`'s
+/// `BACKDROP_PASSES`), and what they bind besides the WGSL globals.
+struct BackdropPipelines {
+    /// `vs_backdrop_pass`: one triangle over the whole pass target.
+    pass_vertex: ID3D11VertexShader,
+    downsample: ID3D11PixelShader,
+    blur: ID3D11PixelShader,
+    composite_vertex: ID3D11VertexShader,
+    composite: ID3D11PixelShader,
+    params_buffer: Option<ID3D11Buffer>,
+    /// Bilinear and clamped to the edge, as WGPU's; the shaders clamp every read to the region.
+    sampler: Option<ID3D11SamplerState>,
+    /// The passes replace what their target holds.
+    pass_blend_state: ID3D11BlendState,
+    /// The composite blends as every other primitive does.
+    composite_blend_state: ID3D11BlendState,
+}
+
+impl BackdropPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vertex = |primitive| -> Result<ID3D11VertexShader> {
+            let raw_shader = RawShaderBytes::wgsl(primitive, ShaderTarget::Vertex)?;
+            create_vertex_shader(device, raw_shader.as_bytes())
+        };
+        let fragment = |primitive| -> Result<ID3D11PixelShader> {
+            let raw_shader = RawShaderBytes::wgsl(primitive, ShaderTarget::Fragment)?;
+            create_fragment_shader(device, raw_shader.as_bytes())
+        };
+        let sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
+        let pass_blend_state = unsafe {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0].BlendEnable = false.into();
+            desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let mut state = None;
+            device.CreateBlendState(&desc, Some(&mut state))?;
+            state.context("CreateBlendState returned no state")?
+        };
+        Ok(Self {
+            pass_vertex: vertex(WgslPrimitive::BackdropDownsample)?,
+            downsample: fragment(WgslPrimitive::BackdropDownsample)?,
+            blur: fragment(WgslPrimitive::BackdropBlur)?,
+            composite_vertex: vertex(WgslPrimitive::BackdropComposite)?,
+            composite: fragment(WgslPrimitive::BackdropComposite)?,
+            params_buffer: create_constant_buffer::<BackdropParams>(device)?,
+            sampler,
+            pass_blend_state,
+            composite_blend_state: create_blend_state(device)?,
+        })
+    }
+}
+
+/// The backdrop blur's copy of its target and the two textures its passes ping-pong between, at
+/// half the copy's size (`gpui::backdrop_blur_texture_size`): 1.5 × the target's bytes, about
+/// 12 MB for a 1440p window. Made on the first blur, grown to the largest target blurred since (a
+/// cached layer can be larger than the window), dropped on resize and device loss.
+struct BackdropTextures {
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    blur_width: u32,
+    blur_height: u32,
+    copy: ID3D11Texture2D,
+    copy_view: Option<ID3D11ShaderResourceView>,
+    blur_a: BackdropTarget,
+    blur_b: BackdropTarget,
+}
+
+/// A blur texture's views; they keep the texture alive.
+struct BackdropTarget {
+    rtv: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+}
+
+impl BackdropTextures {
+    fn new(device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT) -> Result<Self> {
+        let create = |width: u32, height: u32, bind_flags: u32| -> Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind_flags,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+            texture.context("CreateTexture2D returned no texture")
+        };
+        let shader_view = |texture: &ID3D11Texture2D| -> Result<Option<ID3D11ShaderResourceView>> {
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view)) }?;
+            Ok(view)
+        };
+        let (blur_width, blur_height) = gpui::backdrop_blur_texture_size(width, height);
+        let blur_target = || -> Result<BackdropTarget> {
+            let texture = create(
+                blur_width,
+                blur_height,
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            )?;
+            let mut rtv = None;
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }?;
+            Ok(BackdropTarget {
+                rtv,
+                srv: shader_view(&texture)?,
+            })
+        };
+        let copy = create(width, height, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+        Ok(Self {
+            format,
+            width,
+            height,
+            blur_width,
+            blur_height,
+            copy_view: shader_view(&copy)?,
+            copy,
+            blur_a: blur_target()?,
+            blur_b: blur_target()?,
+        })
+    }
+}
+
+/// WGSL's `BackdropParams`, the uniform block every backdrop pass reads.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct BackdropParams {
+    bounds: [f32; 4],
+    content_mask: [f32; 4],
+    content_fade: [f32; 4],
+    /// Top left, top right, bottom right, bottom left.
+    corner_radii: [f32; 4],
+    /// The copied part of the target, in device pixels.
+    region: [f32; 4],
+    direction: [f32; 2],
+    /// The standard deviation at the blur textures' resolution.
+    sigma: f32,
+    downscale: f32,
+    blur_size: [f32; 2],
+    opacity: f32,
+    _pad: f32,
+}
+
+/// Binding registers and entry points of the backdrop blur's passes, translated from WGSL.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+mod wgsl_passes {
+    include!(concat!(env!("OUT_DIR"), "/wgsl_passes.rs"));
+}
+
+const _: () = assert!(std::mem::size_of::<BackdropParams>() == wgsl_passes::PASS_PARAMS_SIZE);
+const _: () = assert!(wgsl_passes::PASS_GLOBALS_SIZE == wgsl_shaders::GLOBALS_SIZE);
+
+/// One backdrop pass: `vertex_count` vertices of `topology` into the bound target, reading
+/// `source`.
+struct BackdropDraw<'a> {
+    vertex: &'a ID3D11VertexShader,
+    fragment: &'a ID3D11PixelShader,
+    params: BackdropParams,
+    source: &'a Option<ID3D11ShaderResourceView>,
+    /// The bound target's viewport, which the WGSL globals carry.
+    viewport: &'a D3D11_VIEWPORT,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+    vertex_count: u32,
+    blend_state: &'a ID3D11BlendState,
+}
+
+fn draw_backdrop_pass(
+    context: &ID3D11DeviceContext,
+    globals: &DirectXGlobalElements,
+    pipelines: &BackdropPipelines,
+    draw: BackdropDraw<'_>,
+) -> Result<()> {
+    update_buffer(
+        context,
+        pipelines
+            .params_buffer
+            .as_ref()
+            .context("backdrop params buffer missing")?,
+        &[draw.params],
+    )?;
+    update_buffer(
+        context,
+        globals
+            .wgsl_global_params_buffer
+            .as_ref()
+            .context("WGSL global params buffer missing")?,
+        &[WgslGlobalParams {
+            viewport_size: [draw.viewport.Width, draw.viewport.Height],
+            premultiplied_alpha: 0,
+            pad: 0,
+        }],
+    )?;
+    update_buffer(
+        context,
+        globals
+            .wgsl_special_constants_buffer
+            .as_ref()
+            .context("WGSL special constants buffer missing")?,
+        &[NagaSpecialConstants::default()],
+    )?;
+    unsafe {
+        context.IASetPrimitiveTopology(draw.topology);
+        context.VSSetShader(draw.vertex, None);
+        context.PSSetShader(draw.fragment, None);
+        context.OMSetBlendState(draw.blend_state, None, 0xFFFFFFFF);
+        let globals_buffer = slice::from_ref(&globals.wgsl_global_params_buffer);
+        let params_buffer = slice::from_ref(&pipelines.params_buffer);
+        context.VSSetConstantBuffers(wgsl_passes::PASS_GLOBALS_REGISTER, Some(globals_buffer));
+        context.PSSetConstantBuffers(wgsl_passes::PASS_GLOBALS_REGISTER, Some(globals_buffer));
+        context.VSSetConstantBuffers(
+            wgsl_passes::PASS_SPECIAL_CONSTANTS_REGISTER,
+            Some(slice::from_ref(&globals.wgsl_special_constants_buffer)),
+        );
+        context.VSSetConstantBuffers(wgsl_passes::PASS_PARAMS_REGISTER, Some(params_buffer));
+        context.PSSetConstantBuffers(wgsl_passes::PASS_PARAMS_REGISTER, Some(params_buffer));
+        context.PSSetShaderResources(
+            wgsl_passes::PASS_TEXTURE_REGISTER,
+            Some(slice::from_ref(draw.source)),
+        );
+        context.PSSetSamplers(
+            wgsl_passes::PASS_SAMPLER_REGISTER,
+            Some(slice::from_ref(&pipelines.sampler)),
+        );
+        context.Draw(draw.vertex_count, 0);
+        // Unbound, so the next pass can draw into the texture this one read.
+        context.PSSetShaderResources(wgsl_passes::PASS_TEXTURE_REGISTER, Some(&[None]));
+    }
+    Ok(())
 }
 
 impl DirectComposition {
@@ -3231,6 +3768,9 @@ pub(crate) mod shader_resources {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum WgslPrimitive {
         Shapes,
+        BackdropDownsample,
+        BackdropBlur,
+        BackdropComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -3241,6 +3781,8 @@ pub(crate) mod shader_resources {
 
     #[cfg(debug_assertions)]
     const WGSL_SHADERS_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/wgsl_shaders.hlsl"));
+    #[cfg(debug_assertions)]
+    const WGSL_PASSES_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/wgsl_passes.hlsl"));
 
     pub(crate) struct RawShaderBytes<'t> {
         inner: &'t [u8],
@@ -3274,20 +3816,57 @@ pub(crate) mod shader_resources {
                 let inner = match (primitive, target) {
                     (WgslPrimitive::Shapes, ShaderTarget::Vertex) => SHAPES_VERTEX_BYTES,
                     (WgslPrimitive::Shapes, ShaderTarget::Fragment) => SHAPES_FRAGMENT_BYTES,
+                    (WgslPrimitive::BackdropDownsample, ShaderTarget::Vertex) => {
+                        BACKDROP_DOWNSAMPLE_VERTEX_BYTES
+                    }
+                    (WgslPrimitive::BackdropDownsample, ShaderTarget::Fragment) => {
+                        BACKDROP_DOWNSAMPLE_FRAGMENT_BYTES
+                    }
+                    (WgslPrimitive::BackdropBlur, ShaderTarget::Vertex) => {
+                        BACKDROP_BLUR_VERTEX_BYTES
+                    }
+                    (WgslPrimitive::BackdropBlur, ShaderTarget::Fragment) => {
+                        BACKDROP_BLUR_FRAGMENT_BYTES
+                    }
+                    (WgslPrimitive::BackdropComposite, ShaderTarget::Vertex) => {
+                        BACKDROP_COMPOSITE_VERTEX_BYTES
+                    }
+                    (WgslPrimitive::BackdropComposite, ShaderTarget::Fragment) => {
+                        BACKDROP_COMPOSITE_FRAGMENT_BYTES
+                    }
                 };
                 Ok(Self { inner })
             }
             #[cfg(debug_assertions)]
             {
-                let entry_point = match (primitive, target) {
+                use super::{wgsl_passes as passes, wgsl_shaders as shaders};
+                let (source, entry_point) = match (primitive, target) {
                     (WgslPrimitive::Shapes, ShaderTarget::Vertex) => {
-                        super::wgsl_shaders::SHAPES_VERTEX_ENTRY_POINT
+                        (WGSL_SHADERS_SOURCE, shaders::SHAPES_VERTEX_ENTRY_POINT)
                     }
                     (WgslPrimitive::Shapes, ShaderTarget::Fragment) => {
-                        super::wgsl_shaders::SHAPES_FRAGMENT_ENTRY_POINT
+                        (WGSL_SHADERS_SOURCE, shaders::SHAPES_FRAGMENT_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropDownsample, ShaderTarget::Vertex) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_DOWNSAMPLE_VERTEX_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropDownsample, ShaderTarget::Fragment) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_DOWNSAMPLE_FRAGMENT_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropBlur, ShaderTarget::Vertex) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_BLUR_VERTEX_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropBlur, ShaderTarget::Fragment) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_BLUR_FRAGMENT_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropComposite, ShaderTarget::Vertex) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_COMPOSITE_VERTEX_ENTRY_POINT)
+                    }
+                    (WgslPrimitive::BackdropComposite, ShaderTarget::Fragment) => {
+                        (WGSL_PASSES_SOURCE, passes::BACKDROP_COMPOSITE_FRAGMENT_ENTRY_POINT)
                     }
                 };
-                let blob = build_wgsl_shader_blob(entry_point, target)?;
+                let blob = build_wgsl_shader_blob(source, entry_point, target)?;
                 let inner = unsafe {
                     std::slice::from_raw_parts(
                         blob.GetBufferPointer() as *const u8,
@@ -3418,7 +3997,11 @@ pub(crate) mod shader_resources {
 
     /// Compiles the translated WGSL at shader model 5.0, the level `gpui_shader_build` writes.
     #[cfg(debug_assertions)]
-    fn build_wgsl_shader_blob(entry_point: &str, target: ShaderTarget) -> Result<ID3DBlob> {
+    fn build_wgsl_shader_blob(
+        source: &str,
+        entry_point: &str,
+        target: ShaderTarget,
+    ) -> Result<ID3DBlob> {
         let entry_point = std::ffi::CString::new(entry_point)?;
         let target = match target {
             ShaderTarget::Vertex => s!("vs_5_0"),
@@ -3428,8 +4011,8 @@ pub(crate) mod shader_resources {
         let mut error_blob = None;
         let compiled = unsafe {
             D3DCompile(
-                WGSL_SHADERS_SOURCE.as_ptr() as *const std::ffi::c_void,
-                WGSL_SHADERS_SOURCE.len(),
+                source.as_ptr() as *const std::ffi::c_void,
+                source.len(),
                 s!("wgsl_shaders.hlsl"),
                 None,
                 None::<&ID3DInclude>,
@@ -3657,5 +4240,263 @@ mod dxgi {
             (number >> 16) & 0xFFFF,
             number & 0xFFFF
         ))
+    }
+}
+
+/// The backdrop blur on a real device, against a Gaussian of a hard edge worked out here.
+#[cfg(test)]
+mod backdrop_tests {
+    use super::*;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        },
+        core::w,
+    };
+
+    const SIZE: i32 = 128;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        )
+    }
+
+    /// `area` black on its left half and white on its right half.
+    fn insert_edge(scene: &mut Scene, area: Bounds<ScaledPixels>) {
+        let half = area.size.width.0 / 2.;
+        for (x, color) in [(0., 0x000000ff), (half, 0xffffffff)] {
+            scene.insert_primitive(Quad {
+                bounds: rect(
+                    area.origin.x.0 + x,
+                    area.origin.y.0,
+                    half,
+                    area.size.height.0,
+                ),
+                content_mask: ContentMask {
+                    bounds: area,
+                    ..Default::default()
+                },
+                background: rgba(color).into(),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn insert_blur(
+        scene: &mut Scene,
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        radius: f32,
+        opacity: f32,
+    ) {
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask {
+                bounds: mask,
+                ..Default::default()
+            },
+            source: PaintSurfaceSource::BackdropBlur(BackdropBlur {
+                radius: ScaledPixels(radius),
+                corner_radii: Corners::default(),
+                opacity,
+                over_layer: false,
+            }),
+            stretch: false,
+        });
+    }
+
+    /// The edge over the whole window, blurred by `radius` in the middle 64 × 64 and clipped to
+    /// `mask`, or without a blur.
+    fn edge_scene(blur: Option<(f32, f32, Bounds<ScaledPixels>)>) -> Scene {
+        let mut scene = Scene::default();
+        let window = rect(0., 0., SIZE as f32, SIZE as f32);
+        insert_edge(&mut scene, window);
+        if let Some((radius, opacity, mask)) = blur {
+            insert_blur(&mut scene, rect(32., 32., 64., 64.), mask, radius, opacity);
+        }
+        scene.finish();
+        scene
+    }
+
+    /// Abramowitz and Stegun 7.1.26, within 1.5e-7.
+    fn erf(x: f64) -> f64 {
+        let t = 1. / (1. + 0.3275911 * x.abs());
+        let poly = t
+            * (0.254829592
+                + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        (1. - poly * (-x * x).exp()).copysign(x)
+    }
+
+    /// The red channel a Gaussian of `sigma` makes of the edge at `edge` at pixel column `x`.
+    fn blurred_edge(x: u32, edge: f64, sigma: f64) -> f64 {
+        let z = (f64::from(x) + 0.5 - edge) / sigma;
+        255. * 0.5 * (1. + erf(z / std::f64::consts::SQRT_2))
+    }
+
+    fn with_renderer(test: impl FnOnce(&mut DirectXRenderer) -> Result<()>) -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("GPUI backdrop blur test"),
+                WS_POPUP,
+                0,
+                0,
+                SIZE + 32,
+                SIZE + 32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| {
+            let mut renderer = DirectXRenderer::new(hwnd, &devices, true)?;
+            renderer.resize(size(DevicePixels(SIZE), DevicePixels(SIZE)))?;
+            anyhow::ensure!(
+                renderer.supports_backdrop_blur(),
+                "This GPU fixture needs feature level 11_0"
+            );
+            test(&mut renderer)
+        })();
+        unsafe { DestroyWindow(hwnd)? };
+        result
+    }
+
+    fn save(image: &image::RgbaImage, name: &str) -> Result<()> {
+        if let Some(directory) = std::env::var_os("GPUI_BLUR_TEST_OUTPUT") {
+            std::fs::create_dir_all(&directory)?;
+            image.save(std::path::Path::new(&directory).join(format!("directx-{name}.png")))?;
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_backdrop_blur_is_a_gaussian_of_what_is_under_it() -> Result<()> {
+        with_renderer(|renderer| {
+            let appearance = WindowBackgroundAppearance::Opaque;
+            let sharp = renderer.render_to_image(&edge_scene(None), appearance)?;
+            let everywhere = rect(0., 0., 1000., 1000.);
+            for radius in [2., 6., 20.] {
+                let blurred = renderer
+                    .render_to_image(&edge_scene(Some((radius, 1., everywhere))), appearance)?;
+                save(&blurred, &format!("edge-{radius}"))?;
+                let mut worst = (0., 0, 0);
+                for (x, y, pixel) in blurred.enumerate_pixels() {
+                    let inside = (32..96).contains(&x) && (32..96).contains(&y);
+                    if !inside {
+                        assert_eq!(
+                            pixel,
+                            sharp.get_pixel(x, y),
+                            "radius {radius}: {x},{y} is outside the blur"
+                        );
+                        continue;
+                    }
+                    let expected = blurred_edge(x, 64., f64::from(radius));
+                    for channel in 0..3 {
+                        let error = (f64::from(pixel[channel]) - expected).abs();
+                        if error > worst.0 {
+                            worst = (error, x, y);
+                        }
+                    }
+                    assert_eq!(pixel[3], 255, "radius {radius}: {x},{y} is not opaque");
+                }
+                // The passes blur at half resolution or less, and sample bilinearly back up.
+                assert!(
+                    worst.0 <= 8.,
+                    "radius {radius}: {},{} is {} off a Gaussian",
+                    worst.1,
+                    worst.2,
+                    worst.0
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_backdrop_blur_keeps_to_its_mask_and_opacity() -> Result<()> {
+        with_renderer(|renderer| {
+            let appearance = WindowBackgroundAppearance::Opaque;
+            let everywhere = rect(0., 0., 1000., 1000.);
+            let sharp = renderer.render_to_image(&edge_scene(None), appearance)?;
+            let full = renderer.render_to_image(&edge_scene(Some((6., 1., everywhere))), appearance)?;
+            let mask = rect(0., 0., 72., SIZE as f32);
+            let half = renderer.render_to_image(&edge_scene(Some((6., 0.5, mask))), appearance)?;
+            save(&half, "masked-half")?;
+            for (x, y, pixel) in half.enumerate_pixels() {
+                let sharp = sharp.get_pixel(x, y);
+                if x >= 72 || !(32..96).contains(&x) || !(32..96).contains(&y) {
+                    assert_eq!(pixel, sharp, "{x},{y} is outside the masked blur");
+                    continue;
+                }
+                let full = full.get_pixel(x, y);
+                for channel in 0..3 {
+                    let expected = (f32::from(sharp[channel]) + f32::from(full[channel])) / 2.;
+                    assert!(
+                        (f32::from(pixel[channel]) - expected).abs() <= 2.,
+                        "{x},{y}: {pixel:?}, half of {sharp:?} and {full:?}"
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_backdrop_blur_in_a_cached_layer_blurs_the_layer() -> Result<()> {
+        with_renderer(|renderer| {
+            let appearance = WindowBackgroundAppearance::Opaque;
+            let layer_bounds = rect(16., 16., 96., 96.);
+
+            let mut direct = Scene::default();
+            insert_edge(&mut direct, layer_bounds);
+            insert_blur(&mut direct, rect(40., 40., 48., 48.), layer_bounds, 6., 1.);
+            direct.finish();
+
+            let mut layer = Scene::default();
+            let local = rect(0., 0., 96., 96.);
+            insert_edge(&mut layer, local);
+            insert_blur(&mut layer, rect(24., 24., 48., 48.), local, 6., 1.);
+            layer.finish();
+            let mut layered = Scene::default();
+            layered.insert_primitive(PaintSurface {
+                order: 0,
+                bounds: layer_bounds,
+                content_mask: ContentMask {
+                    bounds: layer_bounds,
+                    ..Default::default()
+                },
+                source: PaintSurfaceSource::Layer(LayerId(1)),
+                stretch: false,
+            });
+            layered.layers.push(SceneLayer {
+                id: LayerId(1),
+                size: size(DevicePixels(96), DevicePixels(96)),
+                needs_render: true,
+                scene: Some(Box::new(layer)),
+            });
+            layered.finish();
+
+            let direct = renderer.render_to_image(&direct, appearance)?;
+            let layered = renderer.render_to_image(&layered, appearance)?;
+            save(&layered, "layered")?;
+            for y in 16..112 {
+                for x in 16..112 {
+                    let (a, b) = (direct.get_pixel(x, y), layered.get_pixel(x, y));
+                    for channel in 0..4 {
+                        assert!(
+                            a[channel].abs_diff(b[channel]) <= 2,
+                            "{x},{y}: {b:?} in the layer, {a:?} drawn directly"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 }
