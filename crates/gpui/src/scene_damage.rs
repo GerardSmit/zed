@@ -1837,6 +1837,7 @@ mod tests {
                 corner_radii: Corners::default(),
                 opacity: 1.,
                 over_layer: false,
+                lens: None,
             }),
             stretch: false,
         });

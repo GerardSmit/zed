@@ -759,6 +759,33 @@ pub trait Styled: Sized {
         self
     }
 
+    /// [`Styled::backdrop`] for a surface that floats over other content: glass over the window's
+    /// backdrop image, and a solid fill when the window has none.
+    fn backdrop_or_solid(mut self) -> Self {
+        self.style().backdrop = Some(true);
+        self.style().backdrop_solid = Some(true);
+        self
+    }
+
+    /// [`Styled::backdrop_or_solid`] that stays the solid float while the window has glass on
+    /// ([`crate::Window::set_glass`]). Glass is for controls and the surfaces they open (bars,
+    /// menus, popovers, sheets); a tooltip, a toast or a drag chip is too small for a bezel.
+    fn backdrop_or_solid_plain(mut self) -> Self {
+        self.style().backdrop = Some(true);
+        self.style().backdrop_solid = Some(true);
+        self.style().backdrop_plain = Some(true);
+        self
+    }
+
+    /// [`Styled::backdrop`] that turns to glass while the window has glass on
+    /// ([`crate::Window::set_glass`]): a live blur of what is behind, bent through a lens. For a
+    /// surface that floats over content without being a menu or a card, such as a composer.
+    fn backdrop_lens(mut self) -> Self {
+        self.style().backdrop = Some(true);
+        self.style().backdrop_lens = Some(true);
+        self
+    }
+
     /// Blurs whatever is painted under this element by `radius` (a standard deviation) before its
     /// background paints. Falls back to [`Styled::backdrop`] where the renderer cannot blur live.
     fn backdrop_blur(mut self, radius: Pixels) -> Self {

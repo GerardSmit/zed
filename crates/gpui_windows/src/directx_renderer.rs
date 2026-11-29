@@ -1546,6 +1546,9 @@ impl DirectXRenderer {
             blur_size: [textures.blur_width as f32, textures.blur_height as f32],
             opacity: blur.opacity,
             _pad: 0.0,
+            glass: blur.lens.map_or([0.; 4], |lens| {
+                [lens.bezel.0, lens.displacement.0, lens.specular, lens.light_angle]
+            }),
         };
 
         let context = &devices.device_context;
@@ -2254,6 +2257,9 @@ struct BackdropParams {
     blur_size: [f32; 2],
     opacity: f32,
     _pad: f32,
+    /// A glass lens: bezel, largest displacement, rim light strength, light angle. Zero bezel
+    /// is no lens.
+    glass: [f32; 4],
 }
 
 /// Binding registers and entry points of the backdrop blur's passes, translated from WGSL.
@@ -4303,6 +4309,7 @@ mod backdrop_tests {
                 corner_radii: Corners::default(),
                 opacity,
                 over_layer: false,
+                lens: None,
             }),
             stretch: false,
         });

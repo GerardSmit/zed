@@ -297,6 +297,21 @@ pub struct Style {
     /// a render pass: the backdrop is blurred once, not per frame.
     pub backdrop: bool,
 
+    /// With [`Self::backdrop`]: when the window has no backdrop image to show, paint this
+    /// element's solid background at full opacity instead of the window's surface opacity
+    /// ([`Window::set_background_fill_opacity`]). For surfaces that float over other content
+    /// (menus, cards, toasts), which would otherwise show that content through their own text.
+    pub backdrop_solid: bool,
+
+    /// With [`Self::backdrop`]: while the window has glass on ([`Window::set_glass`]), draw this
+    /// element's backdrop as glass (a live blur through a lens) rather than the still image.
+    /// Floating surfaces (`backdrop_solid`) do so without it.
+    pub backdrop_lens: bool,
+
+    /// With `backdrop_solid`: never glass. For a floating surface too small or too brief for a
+    /// lens to read as glass (a tooltip, a toast, a drag chip): it stays the solid float.
+    pub backdrop_plain: bool,
+
     /// Blur whatever is painted under this element by this standard deviation before its
     /// background paints: a live `backdrop-filter: blur()`. Where the renderer cannot
     /// ([`Window::supports_backdrop_blur`]), the element paints the static [`Self::backdrop`]
@@ -742,7 +757,19 @@ impl Style {
         let fill_is_opaque = background_color.is_some_and(|color| {
             color.tag == BackgroundTag::Solid && color.solid.a >= 1.
         }) && window.background_fill_opacity() >= 1.;
+        // Glass: a floating surface, or one that asked, over a window with glass on.
+        let glass = window
+            .glass()
+            .filter(|_| {
+                self.backdrop
+                    && !self.backdrop_plain
+                    && (self.backdrop_solid || self.backdrop_lens)
+            });
         match self.backdrop_blur {
+            _ if glass.is_some() => {
+                let glass = glass.unwrap();
+                window.paint_backdrop_lens(bounds, corner_radii, glass.blur, Some(glass.lens));
+            }
             Some(_) if fill_is_opaque => {}
             Some(radius) if window.supports_backdrop_blur() => {
                 window.paint_backdrop_blur(bounds, corner_radii, radius);
@@ -752,7 +779,37 @@ impl Style {
             None => {}
         }
 
-        if background_color.is_some_and(|color| !color.is_transparent()) {
+        // A floating surface (`backdrop_solid`) is never as see-through as a panel: solid when
+        // the window has no backdrop image to show under it, and at least `FLOAT_MIN_OPACITY`
+        // over one, so what it floats over does not read through its text.
+        const FLOAT_MIN_OPACITY: f32 = 0.94;
+        let float_opacity = (self.backdrop_solid
+            && background_color.is_some_and(|color| color.tag == BackgroundTag::Solid))
+        .then(|| {
+            if window.has_backdrop() {
+                FLOAT_MIN_OPACITY
+            } else {
+                1.
+            }
+        })
+        .filter(|floor| window.background_fill_opacity() < *floor);
+        // Through glass the fill is the glass's own tint, thin enough to see the lens.
+        let float_opacity = match glass {
+            Some(glass) if background_color.is_some_and(|color| color.tag == BackgroundTag::Solid) => {
+                Some(glass.fill_opacity)
+            }
+            _ => float_opacity,
+        };
+        if let Some(opacity) = float_opacity {
+            window.paint_quad(quad(
+                bounds,
+                corner_radii,
+                background_color.unwrap_or_default().opacity(opacity),
+                Edges::default(),
+                Hsla::default(),
+                self.border_style,
+            ));
+        } else if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid
@@ -854,6 +911,9 @@ impl Default for Style {
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
             backdrop: false,
+            backdrop_solid: false,
+            backdrop_lens: false,
+            backdrop_plain: false,
             backdrop_blur: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,

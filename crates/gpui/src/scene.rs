@@ -1427,6 +1427,27 @@ pub struct BackdropBlur {
     /// Over an effect layer's cut-out ([`SurfaceEffect::layer`]): what lies under it is the
     /// platform's layer, so the platform blurs the layer there and the renderer skips it.
     pub over_layer: bool,
+    /// Draw the blur through a glass lens: bent along the shape's edge, with a rim light.
+    pub lens: Option<GlassLens<ScaledPixels>>,
+}
+
+/// A glass lens over a [`BackdropBlur`] ("liquid glass"): the shape is a slab with a rounded
+/// bezel, and what is behind it is seen bent through that bezel, as through thick glass.
+///
+/// Inside `bezel` of the shape's edge the surface curves down to the edge (a convex squircle
+/// profile); the flat middle bends nothing. A ray through the curved part is refracted by
+/// Snell's law at a refractive index of 1.5 and lands further in, so the edge shows a
+/// compressed, displaced band of the backdrop. `displacement` is the largest shift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassLens<P> {
+    /// Width of the curved band along the edge.
+    pub bezel: P,
+    /// The largest distance the backdrop is displaced by, at the steepest part of the bezel.
+    pub displacement: P,
+    /// Strength (0..1) of the white rim light on the bezel.
+    pub specular: f32,
+    /// Direction the rim light comes from, in radians (0 is from the right, clockwise).
+    pub light_angle: f32,
 }
 
 /// The largest factor a backdrop is downsampled by before it is blurred.
@@ -1791,6 +1812,7 @@ mod tests {
             corner_radii: Corners::default(),
             opacity: 1.,
             over_layer: false,
+            lens: None,
         };
         let bounds = Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(y)),

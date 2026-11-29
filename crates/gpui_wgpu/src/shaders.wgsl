@@ -2058,6 +2058,9 @@ struct BackdropParams {
     blur_size: vec2<f32>,
     opacity: f32,
     _pad: f32,
+    // A glass lens (`gpui::GlassLens`): bezel width, largest displacement (both in device
+    // pixels), rim light strength, and the light's angle. A zero bezel is no lens.
+    glass: vec4<f32>,
 }
 
 @group(1) @binding(0) var<uniform> backdrop: BackdropParams;
@@ -2138,17 +2141,54 @@ fn fs_backdrop_composite(input: BackdropVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let region = backdrop_low_region();
-    let low = clamp(input.position.xy / backdrop.downscale, region.xy, region.zw);
-    let blurred = textureSampleLevel(t_backdrop, s_backdrop, low / backdrop.blur_size, 0.0);
     let distance = quad_sdf(input.position.xy, backdrop.bounds, backdrop.corner_radii);
+    // Glass: the shape is a slab whose surface curves down to the edge across a bezel. A ray
+    // through the curved part is refracted (Snell's law, n = 1.5) and lands further in, so near
+    // the edge the backdrop is read from a point displaced along the inward normal; the flat
+    // middle reads straight through. The rim of the bezel catches a light.
+    var source = input.position.xy;
+    var rim = 0.0;
+    let bezel = backdrop.glass.x;
+    let depth = -distance;
+    if (bezel > 0.0 && depth < bezel) {
+        // The outward normal: the gradient of the distance field.
+        let step = 1.0;
+        let gradient = vec2<f32>(
+            quad_sdf(input.position.xy + vec2<f32>(step, 0.0), backdrop.bounds, backdrop.corner_radii)
+                - quad_sdf(input.position.xy - vec2<f32>(step, 0.0), backdrop.bounds, backdrop.corner_radii),
+            quad_sdf(input.position.xy + vec2<f32>(0.0, step), backdrop.bounds, backdrop.corner_radii)
+                - quad_sdf(input.position.xy - vec2<f32>(0.0, step), backdrop.bounds, backdrop.corner_radii));
+        let normal = gradient / max(length(gradient), 0.0001);
+        // 0 at the edge, 1 where the bezel meets the flat middle.
+        let x = saturate(depth / bezel);
+        // The convex squircle profile, y = (1 - (1 - x)^4)^(1/4), and its slope.
+        let u = 1.0 - x;
+        let height = pow(max(1.0 - u * u * u * u, 0.0001), 0.25);
+        let slope = u * u * u / (height * height * height);
+        // A ray coming straight down meets the surface at the slope's angle and leaves it bent.
+        let incident = atan(slope);
+        let refracted = asin(sin(incident) / 1.5);
+        // How far in it lands by the time it has crossed the glass under that point. 0.44 is
+        // this curve's largest value, so `glass.y` is the largest shift in pixels.
+        let shift = tan(incident - refracted) * height / 0.44;
+        source = input.position.xy - normal * shift * backdrop.glass.y;
+        // The rim light: strongest where the surface is steepest and faces the light or its
+        // opposite, as a bevel lit from one side shines on the far side too.
+        let light = vec2<f32>(cos(backdrop.glass.w), sin(backdrop.glass.w));
+        let facing = abs(dot(normal, light));
+        rim = backdrop.glass.z * facing * facing * u * u * u;
+    }
+    let low = clamp(source / backdrop.downscale, region.xy, region.zw);
+    let blurred = textureSampleLevel(t_backdrop, s_backdrop, low / backdrop.blur_size, 0.0);
     let coverage = saturate(0.5 - distance)
         * fade_alpha(input.position.y, fade_vector(backdrop.content_fade))
         * backdrop.opacity;
+    let lit = vec4<f32>(blurred.rgb + vec3<f32>(rim), max(blurred.a, rim));
     // The copy holds the target's own encoding: premultiplied when the target is.
     if (globals.premultiplied_alpha != 0u) {
-        return blurred * coverage;
+        return lit * coverage;
     }
-    return vec4<f32>(blurred.rgb, blurred.a * coverage);
+    return vec4<f32>(lit.rgb, lit.a * coverage);
 }
 
 // --- effects --- //

@@ -1330,6 +1330,17 @@ impl InputHandler for ZoomedInputHandler {
     }
 }
 
+/// The glass a window's floating surfaces are drawn with ([`Window::set_glass`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowGlass {
+    /// Standard deviation of the blur behind the glass.
+    pub blur: Pixels,
+    /// The lens the blur is seen through.
+    pub lens: crate::GlassLens<Pixels>,
+    /// The opacity (0..1) a floating surface's own fill is painted at over the glass.
+    pub fill_opacity: f32,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1362,6 +1373,7 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     background_fill_opacity: f32,
     backdrop: Option<Arc<RenderImage>>,
+    glass: Option<WindowGlass>,
     backdrop_bounds: Option<Bounds<Pixels>>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2095,6 +2107,7 @@ impl Window {
             element_opacity: 1.0,
             background_fill_opacity: 1.0,
             backdrop: None,
+            glass: None,
             backdrop_bounds: None,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4943,6 +4956,24 @@ impl Window {
         self.backdrop = image;
     }
 
+    /// Whether a backdrop image is set ([`Self::set_backdrop`]).
+    pub fn has_backdrop(&self) -> bool {
+        self.backdrop.is_some()
+    }
+
+    /// Make floating surfaces glass ([`Styled::backdrop_or_solid`], [`Styled::backdrop_lens`]):
+    /// they blur what is really behind them and bend it through a lens, instead of painting the
+    /// still backdrop image. A root view sets this on every render, like [`Self::set_backdrop`];
+    /// `None` is the plain look. Nothing changes where the renderer cannot blur live.
+    pub fn set_glass(&mut self, glass: Option<WindowGlass>) {
+        self.glass = glass;
+    }
+
+    /// The glass floating surfaces are drawn with, when the renderer can draw it.
+    pub fn glass(&self) -> Option<WindowGlass> {
+        self.glass.filter(|_| self.supports_backdrop_blur())
+    }
+
     /// Where the backdrop image is drawn, in window coordinates, instead of cover-fitted to the
     /// window: for a root view that places its own background image elsewhere, so the backdrop
     /// stays aligned with it. `None` is cover. Set on every render, like [`Self::set_backdrop`].
@@ -4979,6 +5010,18 @@ impl Window {
         corner_radii: Corners<Pixels>,
         radius: Pixels,
     ) {
+        self.paint_backdrop_lens(bounds, corner_radii, radius, None);
+    }
+
+    /// [`Self::paint_backdrop_blur`] seen through a glass lens (`lens`): the blurred backdrop is
+    /// bent along the shape's edge and lit along its rim. See [`crate::GlassLens`].
+    pub fn paint_backdrop_lens(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+        lens: Option<crate::GlassLens<Pixels>>,
+    ) {
         use crate::{BackdropBlur, PaintSurface, PaintSurfaceSource};
 
         self.invalidator.debug_assert_paint();
@@ -5004,6 +5047,12 @@ impl Window {
                 corner_radii: corner_radii.scale(scale_factor),
                 opacity,
                 over_layer,
+                lens: lens.map(|lens| crate::GlassLens {
+                    bezel: lens.bezel.scale(scale_factor),
+                    displacement: lens.displacement.scale(scale_factor),
+                    specular: lens.specular,
+                    light_angle: lens.light_angle,
+                }),
             }),
             stretch: false,
         });
