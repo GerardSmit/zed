@@ -457,15 +457,12 @@ unsafe fn parse_keystroke(native_event: id) -> Keystroke {
                 }
 
                 if !control && !command && !function {
-                    let mut mods = NO_MOD;
-                    if shift {
-                        mods |= SHIFT_MOD;
+                    // Injected text can reuse one virtual key code for every character.
+                    let characters = native_event.characters();
+                    let text = characters.to_str();
+                    if !text.is_empty() {
+                        key_char = Some(text.to_owned());
                     }
-                    if alt {
-                        mods |= OPTION_MOD;
-                    }
-
-                    key_char = Some(chars_for_modified_key(native_event.keyCode(), mods));
                 }
 
                 if shift
@@ -508,7 +505,6 @@ fn always_use_command_layout() -> bool {
 const NO_MOD: u32 = 0;
 const CMD_MOD: u32 = 1;
 const SHIFT_MOD: u32 = 2;
-const OPTION_MOD: u32 = 8;
 
 fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
     // Values from: https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h#L126
@@ -572,4 +568,51 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ns_string;
+    use cocoa::{
+        base::{NO, nil},
+        foundation::NSPoint,
+    };
+    use objc::{class, rc::autoreleasepool};
+
+    fn native_keystroke(
+        text: &str,
+        unmodified_text: &str,
+        modifiers: NSEventModifierFlags,
+    ) -> Keystroke {
+        autoreleasepool(|| unsafe {
+            let event =
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
+                    class!(NSEvent) as *const _ as id,
+                    NSEventType::NSKeyDown,
+                    NSPoint::new(0., 0.),
+                    modifiers,
+                    0.,
+                    0,
+                    nil,
+                    ns_string(text),
+                    ns_string(unmodified_text),
+                    NO,
+                    0,
+                );
+            assert!(!event.is_null());
+            parse_keystroke(event)
+        })
+    }
+
+    #[test]
+    fn native_events_can_carry_different_text_with_the_same_key_code() {
+        for text in ["b", "Z", "é", "😀"] {
+            let keystroke = native_keystroke(text, text, NSEventModifierFlags::empty());
+            assert_eq!(keystroke.key_char.as_deref(), Some(text));
+        }
+
+        let keystroke = native_keystroke("", "a", NSEventModifierFlags::NSAlternateKeyMask);
+        assert_eq!(keystroke.key_char, None);
+    }
 }
