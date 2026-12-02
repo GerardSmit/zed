@@ -722,6 +722,15 @@ impl Scene {
         }
     }
 
+    /// Marks a sprite whose atlas content was uploaded this frame as changed.
+    pub(crate) fn note_fresh_content(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        mask: ContentMask<ScaledPixels>,
+    ) {
+        self.fresh_content.push(footprint(bounds, mask));
+    }
+
     /// Compare final primitive values and their overlapping paint order, without retaining another
     /// scene copy.
     /// `pending` preserves changes from frames drawn but not yet presented.
@@ -758,6 +767,9 @@ impl Scene {
         let mut scratch = std::mem::take(&mut self.damage_scratch);
         let mut damage = scratch.compare(previous, self);
         self.damage_scratch = scratch;
+        for bounds in &self.fresh_content {
+            damage.include(*bounds);
+        }
         for surface in &self.surfaces {
             let PaintSurfaceSource::Layer(id) = surface.source else {
                 continue;
@@ -1657,6 +1669,21 @@ mod tests {
             stretch: true,
         });
         scene
+    }
+
+    #[test]
+    fn freshly_uploaded_content_is_damage_even_when_primitives_match() {
+        let old = Scene::default();
+        let mut new = Scene::default();
+        new.note_fresh_content(
+            rect(10., 10., 20., 20.),
+            ContentMask {
+                bounds: rect(0., 0., 100., 100.),
+                ..Default::default()
+            },
+        );
+        new.update_damage(&old, false);
+        assert_eq!(new.damage, SceneDamage::Partial(rect(9., 9., 22., 22.)));
     }
 
     #[test]

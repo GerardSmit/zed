@@ -77,6 +77,9 @@ pub struct Scene {
     /// `SurfaceSource::Layer(id)`. See `Window::paint_layer`.
     pub layers: Vec<SceneLayer>,
     damage_scratch: damage::DamageScratch,
+    /// Footprints of sprites whose atlas tile was filled this frame. The atlas reuses a freed
+    /// tile's id, so a new image in an old image's slot compares equal to last frame's sprite.
+    fresh_content: Vec<Bounds<ScaledPixels>>,
     /// Live elements' primitives; `paint_operations` holds a `Live` marker in their place.
     live: collections::FxHashMap<LiveId, LiveContent>,
     /// Collects a live element's primitives while it paints.
@@ -125,6 +128,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.layers.clear();
+        self.fresh_content.clear();
         self.live.clear();
         self.live_capture = None;
         self.replayed_live.clear();

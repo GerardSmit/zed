@@ -5757,9 +5757,11 @@ impl Window {
             frame_index,
         };
 
+        let mut uploaded = false;
         let tile = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
+                uploaded = true;
                 Ok(Some((
                     data.size(frame_index),
                     Cow::Borrowed(
@@ -5818,6 +5820,11 @@ impl Window {
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
+        if uploaded {
+            self.next_frame
+                .scene
+                .note_fresh_content(visible_bounds_snapped, content_mask);
+        }
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
             pad: 0,
