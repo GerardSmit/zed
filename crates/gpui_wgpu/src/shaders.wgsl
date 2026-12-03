@@ -1583,7 +1583,30 @@ fn fs_shape(input: ShapeVarying) -> @location(0) vec4<f32> {
 
     var color: vec3<f32>;
     var alpha: f32;
-    if (shape.material == 1u) {
+    if (shape.material == 2u) {
+        // lighting: start, sweep, width, halo. The angle runs clockwise from straight up in
+        // outline space, before the warp.
+        let offset = point - shape.placement.xy;
+        let outline_point = vec2<f32>(
+            shape.transform.x * offset.x + shape.transform.y * offset.y,
+            shape.transform.z * offset.x + shape.transform.w * offset.y,
+        );
+        let tau = 6.2831853;
+        let angle = (atan2(outline_point.x, -outline_point.y) + tau) % tau;
+        let sweep = shape.lighting.y;
+        var arc = 1.0;
+        if (sweep < tau - 1e-3) {
+            let into = (angle - shape.lighting.x + tau) % tau;
+            let feather = clamp(0.5 * sweep, 1e-3, 0.06);
+            arc = smoothstep(0.0, feather, into) * (1.0 - smoothstep(sweep - feather, sweep, into));
+        }
+        let half_width = 0.5 * shape.lighting.z;
+        let band = saturate(0.5 - (abs(distance) - half_width) / pixel) * arc;
+        let halo = exp(-max(abs(distance) - half_width, 0.0) / 0.06) * 0.35 * shape.lighting.w
+            * edge_fade * arc * (1.0 - band);
+        color = input.primary.rgb * (band + halo);
+        alpha = band + halo;
+    } else if (shape.material == 1u) {
         let halo = exp(-max(distance, 0.0) / 0.06) * 0.35 * shape.lighting.w * edge_fade
             * (1.0 - coverage);
         color = input.primary.rgb * (coverage + halo);

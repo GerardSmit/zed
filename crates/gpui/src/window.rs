@@ -5271,6 +5271,22 @@ impl Window {
                 [0., 0., 0., halo.max(0.)],
                 [color, Hsla::default(), Hsla::default(), Hsla::default()],
             ),
+            crate::ShapeMaterial::Rim {
+                color,
+                width,
+                start,
+                sweep,
+                halo,
+            } => (
+                2,
+                [
+                    start.rem_euclid(std::f32::consts::TAU),
+                    sweep.clamp(0., std::f32::consts::TAU),
+                    width.max(0.),
+                    halo.max(0.),
+                ],
+                [color, Hsla::default(), Hsla::default(), Hsla::default()],
+            ),
         };
         self.next_frame.scene.insert_primitive(crate::Shape {
             order: 0,

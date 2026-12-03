@@ -917,7 +917,7 @@ pub struct Shape {
     /// Key light angle, inner light angle, rim strength and halo strength.
     pub lighting: [f32; 4],
     /// Glass: primary, secondary, deep and rim, with `colors[0].a` as the whole shape's opacity.
-    /// Glow: the colour, then unused.
+    /// Glow and Rim: the colour, then unused.
     pub colors: [Hsla; 4],
 }
 
@@ -1094,6 +1094,21 @@ pub enum ShapeMaterial {
         /// Halo strength.
         halo: f32,
     },
+    /// A band straddling the outline's edge, drawn only within an arc about the outline's centre:
+    /// a progress ring, or a light circling a shape. The angle is measured clockwise on screen
+    /// from straight up, in the outline's own space, so it follows the shape's transform.
+    Rim {
+        /// The band's colour.
+        color: Hsla,
+        /// The band's full width in outline radii, centred on the edge.
+        width: f32,
+        /// Where the arc starts, in radians clockwise from 12 o'clock; wrapped to 0..2π.
+        start: f32,
+        /// How far the arc runs, in radians; 2π or more draws the whole rim.
+        sweep: f32,
+        /// Strength of a soft glow of the same colour outside the band; 0 for none.
+        halo: f32,
+    },
 }
 
 /// Places a [`ShapeOutline`] in its bounds: a map from outline space to bounds space (the bounds'
@@ -1116,6 +1131,13 @@ impl Default for ShapeTransform {
 }
 
 impl ShapeTransform {
+    /// How much the transform scales lengths on average: the square root of how much it scales
+    /// areas. Divide a width in bounds space by it for the same width in outline space.
+    pub fn linear_scale(&self) -> f32 {
+        let [[a, b], [c, d]] = self.matrix;
+        (a * d - b * c).abs().sqrt()
+    }
+
     /// Rotate by `radians`, turning +x toward +y (clockwise on screen).
     pub fn rotate(self, radians: f32) -> Self {
         let (sin, cos) = radians.sin_cos();
