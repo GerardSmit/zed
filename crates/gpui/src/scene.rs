@@ -1100,7 +1100,8 @@ pub enum ShapeMaterial {
     Rim {
         /// The band's colour.
         color: Hsla,
-        /// The band's full width in outline radii, centred on the edge.
+        /// The band's full width in bounds space (the bounds' largest centred square is 2 across),
+        /// centred on the edge, so the same width draws the same line on any outline.
         width: f32,
         /// Where the arc starts, in radians clockwise from 12 o'clock; wrapped to 0..2π.
         start: f32,
@@ -1131,13 +1132,6 @@ impl Default for ShapeTransform {
 }
 
 impl ShapeTransform {
-    /// How much the transform scales lengths on average: the square root of how much it scales
-    /// areas. Divide a width in bounds space by it for the same width in outline space.
-    pub fn linear_scale(&self) -> f32 {
-        let [[a, b], [c, d]] = self.matrix;
-        (a * d - b * c).abs().sqrt()
-    }
-
     /// Rotate by `radians`, turning +x toward +y (clockwise on screen).
     pub fn rotate(self, radians: f32) -> Self {
         let (sin, cos) = radians.sin_cos();

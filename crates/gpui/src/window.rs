@@ -125,6 +125,9 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    pub invalidated_in_draw: bool,
+    pub redrawn_for_invalidation: bool,
+    pub redraw_requested_by_invalidation: bool,
     pub update_count: usize,
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
@@ -157,6 +160,9 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                invalidated_in_draw: false,
+                redrawn_for_invalidation: false,
+                redraw_requested_by_invalidation: false,
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -188,8 +194,29 @@ impl WindowInvalidator {
             }
             true
         } else {
+            inner.invalidated_in_draw = true;
             false
         }
+    }
+
+    /// Whether a view was invalidated while the window was drawing, and so needs a frame of its
+    /// own: the window was marked clean when the draw began and nothing else would redraw it.
+    /// Answers true once per such draw, and not for a draw that was itself caused by one, so a
+    /// view that notifies on every render costs one extra frame rather than a redraw loop.
+    pub fn take_invalidated_in_draw(&self) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let invalidated = mem::take(&mut inner.invalidated_in_draw);
+        let redraw = invalidated && !inner.redrawn_for_invalidation;
+        inner.redraw_requested_by_invalidation |= redraw;
+        redraw
+    }
+
+    /// Marks the start of a draw: only the draw that an in-draw invalidation asked for is
+    /// answered without a further frame of its own.
+    fn begin_draw(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.redrawn_for_invalidation = mem::take(&mut inner.redraw_requested_by_invalidation);
+        inner.invalidated_in_draw = false;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -2487,6 +2514,9 @@ impl Window {
         self.next_frame.scene.finish();
         mem::swap(&mut self.next_frame.scene, &mut self.rendered_frame.scene);
         self.invalidator.set_phase(DrawPhase::None);
+        if self.invalidator.take_invalidated_in_draw() {
+            self.invalidator.set_dirty(true);
+        }
         self.needs_present.set(true);
     }
 
@@ -3503,6 +3533,7 @@ impl Window {
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
+        self.invalidator.begin_draw();
         self.requested_autoscroll = None;
 
         if live_only && self.dirty_views.is_empty() {
@@ -3616,6 +3647,9 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
+        if self.invalidator.take_invalidated_in_draw() {
+            self.invalidator.set_dirty(true);
+        }
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
@@ -8772,6 +8806,67 @@ mod tests {
         assert!(
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
+        );
+    }
+
+    /// A notify from inside render lands while the window is already marked clean for the frame,
+    /// so without a frame of its own it would wait for unrelated activity to be seen.
+    #[gpui::test]
+    fn test_notify_during_draw_schedules_one_more_frame(cx: &mut TestAppContext) {
+        struct NotifiesOnce {
+            remaining: usize,
+            renders: usize,
+        }
+        impl Render for NotifiesOnce {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                if self.remaining > 0 {
+                    self.remaining -= 1;
+                    cx.notify();
+                }
+                div()
+            }
+        }
+
+        let window = cx.add_window(|_, _| NotifiesOnce { remaining: 0, renders: 0 });
+        let test_window = cx.test_window(window.into());
+        let frame = |cx: &mut TestAppContext| {
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            cx.run_until_parked();
+        };
+        let renders = |cx: &mut TestAppContext| window.update(cx, |view, _, _| view.renders).unwrap();
+        frame(cx);
+        let settled = renders(cx);
+
+        window
+            .update(cx, |view, _, cx| {
+                view.remaining = 1;
+                cx.notify();
+            })
+            .unwrap();
+        frame(cx);
+        frame(cx);
+        assert_eq!(
+            renders(cx),
+            settled + 2,
+            "a notify during render must get a render of its own"
+        );
+        frame(cx);
+        assert_eq!(renders(cx), settled + 2, "and then the window settles");
+
+        window
+            .update(cx, |view, _, cx| {
+                view.remaining = usize::MAX;
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..4 {
+            frame(cx);
+        }
+        assert!(
+            renders(cx) <= settled + 4,
+            "a view that notifies on every render must not keep the window redrawing: {} renders",
+            renders(cx) - settled - 2
         );
     }
 
