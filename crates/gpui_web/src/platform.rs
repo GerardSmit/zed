@@ -23,16 +23,49 @@ use std::{
 };
 use wasm_bindgen::prelude::*;
 
-static BUNDLED_FONTS: &[&[u8]] = &[
-    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
-    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
-    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
-    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
-    include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
-    include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf"),
-    include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf"),
-    include_bytes!("../../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
-];
+/// The font files the browser platform registers at startup, the only fonts a page has.
+///
+/// Public so an embedder that needs the same bytes (a second registration, a rasterizer of its
+/// own) borrows this copy: a second `include_bytes!` of a file is a second copy in the module.
+pub struct BundledFonts {
+    pub sans_regular: &'static [u8],
+    pub sans_italic: &'static [u8],
+    pub sans_bold: &'static [u8],
+    pub sans_bold_italic: &'static [u8],
+    pub mono_regular: &'static [u8],
+    pub mono_bold: &'static [u8],
+    pub mono_italic: &'static [u8],
+    pub mono_bold_italic: &'static [u8],
+}
+
+pub static BUNDLED_FONTS: BundledFonts = BundledFonts {
+    sans_regular: include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+    sans_italic: include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
+    sans_bold: include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
+    sans_bold_italic: include_bytes!(
+        "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
+    ),
+    mono_regular: include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
+    mono_bold: include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf"),
+    mono_italic: include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf"),
+    mono_bold_italic: include_bytes!("../../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
+};
+
+impl BundledFonts {
+    /// Every file, in registration order: the regular sans face first, which makes it the fallback.
+    pub fn all(&self) -> [&'static [u8]; 8] {
+        [
+            self.sans_regular,
+            self.sans_italic,
+            self.sans_bold,
+            self.sans_bold_italic,
+            self.mono_regular,
+            self.mono_bold,
+            self.mono_italic,
+            self.mono_bold_italic,
+        ]
+    }
+}
 
 pub struct WebPlatform {
     browser_window: web_sys::Window,
@@ -136,8 +169,9 @@ impl WebPlatform {
             "IBM Plex Sans",
         ));
         let fonts = BUNDLED_FONTS
-            .iter()
-            .map(|bytes| Cow::Borrowed(*bytes))
+            .all()
+            .into_iter()
+            .map(Cow::Borrowed)
             .collect();
         if let Err(error) = text_system.add_fonts(fonts) {
             log::error!("failed to load bundled fonts: {error:#}");

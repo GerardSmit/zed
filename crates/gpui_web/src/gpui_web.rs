@@ -22,5 +22,5 @@ pub use gpui_wgpu::WebBackendPreference;
 pub use http_client::{FetchCredentials, FetchHttpClient};
 pub use keyboard::WebKeyboardLayout;
 pub use logging::init_logging;
-pub use platform::{WebPlatform, WebWindowError};
+pub use platform::{BUNDLED_FONTS, BundledFonts, WebPlatform, WebWindowError};
 pub use window::WebWindow;
