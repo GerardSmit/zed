@@ -270,6 +270,9 @@ impl EffectParams {
                 EffectKind::Bars => 0,
                 EffectKind::Rings => 1,
                 EffectKind::Aurora => 2,
+                EffectKind::Waves => 4,
+                EffectKind::Orbs => 5,
+                EffectKind::Strings => 6,
             },
             _pad: 0,
             levels,
@@ -713,9 +716,13 @@ struct WgpuPipelines {
     backdrop_downsample: LazyPipeline,
     backdrop_blur: LazyPipeline,
     backdrop_composite: LazyPipeline,
+    /// Blurs over a light layer: replace the colour and leave the alpha as it is.
+    backdrop_light_composite: LazyPipeline,
     effects: LazyPipeline,
     /// Effect layers: scale what is drawn by one minus the coverage.
     cutouts: LazyPipeline,
+    /// Light layers: scale only the alpha by one minus the coverage.
+    light_cutouts: LazyPipeline,
 }
 
 impl WgpuPipelines {
@@ -727,6 +734,7 @@ impl WgpuPipelines {
             &self.backdrop_downsample,
             &self.backdrop_blur,
             &self.backdrop_composite,
+            &self.backdrop_light_composite,
             &self.layer_composite,
             &self.underlines,
             &self.paths,
@@ -735,6 +743,7 @@ impl WgpuPipelines {
             &self.surfaces,
             &self.effects,
             &self.cutouts,
+            &self.light_cutouts,
         ]
         .into_iter()
         .any(LazyPipeline::warm)
@@ -2055,12 +2064,35 @@ impl WgpuRenderer {
             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         };
+        let keep = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
         let cutout_target = wgpu::ColorTargetState {
             blend: Some(wgpu::BlendState { color: erase, alpha: erase }),
             ..color_target.clone()
         };
+        let light_cutout_target = wgpu::ColorTargetState {
+            blend: Some(wgpu::BlendState { color: keep, alpha: erase }),
+            ..color_target.clone()
+        };
+        let backdrop_light_composite = lazy(
+            "backdrop_light_composite",
+            "vs_backdrop_composite",
+            "fs_backdrop_light_composite",
+            backdrop,
+            false,
+            strip,
+            wgpu::ColorTargetState {
+                blend: Some(wgpu::BlendState { color: blend_mode.color, alpha: keep }),
+                ..color_target.clone()
+            },
+            1,
+        );
         let effects = lazy("effects", "vs_effect", "fs_effect", effect, false, strip, color_target, 1);
         let cutouts = lazy("cutouts", "vs_effect", "fs_effect", effect, false, strip, cutout_target, 1);
+        let light_cutouts = lazy("light_cutouts", "vs_effect", "fs_effect", effect, false, strip, light_cutout_target, 1);
 
         WgpuPipelines {
             frame_clear,
@@ -2082,8 +2114,10 @@ impl WgpuRenderer {
             backdrop_downsample,
             backdrop_blur,
             backdrop_composite,
+            backdrop_light_composite,
             effects,
             cutouts,
+            light_cutouts,
         }
     }
 
@@ -2824,7 +2858,7 @@ impl WgpuRenderer {
         self.resources().next_effect.set(0);
         for layer in self.resources().layer_textures.values() { layer.next_composite.set(0); }
         let blurs_backdrop = self.backdrop_blur_supported && scene.surfaces.iter()
-            .any(|surface| matches!(surface.source, PaintSurfaceSource::BackdropBlur(blur) if !blur.over_layer));
+            .any(|surface| matches!(surface.source, PaintSurfaceSource::BackdropBlur(blur) if blur.reads_target()));
         anyhow::ensure!(!blurs_backdrop || target.usage().contains(wgpu::TextureUsages::COPY_SRC),
             "Backdrop blur requires a readable external target");
         if blurs_backdrop { self.ensure_backdrop_textures(target.width(), target.height()); }
@@ -2975,7 +3009,7 @@ impl WgpuRenderer {
             && scene
                 .surfaces
                 .iter()
-                .any(|surface| matches!(surface.source, PaintSurfaceSource::BackdropBlur(blur) if !blur.over_layer));
+                .any(|surface| matches!(surface.source, PaintSurfaceSource::BackdropBlur(blur) if blur.reads_target()));
         if blurs_backdrop {
             self.ensure_backdrop_textures(self.surface_config.width, self.surface_config.height);
             damage = SceneDamage::Full;
@@ -3316,7 +3350,7 @@ impl WgpuRenderer {
                                 self.draw_surfaces(std::slice::from_ref(surface), globals, &mut pass);
                                 continue;
                             };
-                            if !blurs_backdrop || blur.over_layer {
+                            if !blurs_backdrop || !blur.reads_target() {
                                 continue;
                             }
                             drop(pass);
@@ -3324,7 +3358,12 @@ impl WgpuRenderer {
                             pass = scene_pass(encoder, frame_view, false, area, depth);
                             set_damage_scissor(&mut pass, bounds);
                             if let Some(binding) = composite {
-                                pass.set_pipeline(&self.resources().pipelines.backdrop_composite);
+                                let pipelines = &self.resources().pipelines;
+                                pass.set_pipeline(if blur.over_light {
+                                    &pipelines.backdrop_light_composite
+                                } else {
+                                    &pipelines.backdrop_composite
+                                });
                                 pass.set_bind_group(0, globals, &[]);
                                 pass.set_bind_group(1, &binding, &[]);
                                 pass.draw(0..4, 0..1);
@@ -3760,14 +3799,18 @@ impl WgpuRenderer {
                        bind_group: &wgpu::BindGroup,
                        target: &wgpu::TextureView| {
             let timing = self.frame_timings.as_ref().and_then(|timings| timings.begin_pass(crate::frame_timings::PassKind::Blur, encoder));
-            crate::pass_trace::note(|| label.to_string());
+            // Each pass covers its scissor completely and nothing outside it is read, so the
+            // pass clears and renders only that area. Loading the whole scratch texture instead
+            // makes a tiling GPU load and store every tile of it, for every blur, every frame.
+            let label = format!("{label}@area={scissor_x},{scissor_y},{scissor_width},{scissor_height}");
+            crate::pass_trace::note(|| label.clone());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
+                label: Some(&label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -4053,7 +4096,11 @@ impl WgpuRenderer {
         }
         let (buffer, binding) = &bindings[index];
         resources.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
-        let pipeline = if effect.layer.is_some() { &resources.pipelines.cutouts } else { &resources.pipelines.effects };
+        let pipeline = match effect.layer {
+            Some(_) if effect.adds => &resources.pipelines.light_cutouts,
+            Some(_) => &resources.pipelines.cutouts,
+            None => &resources.pipelines.effects,
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, globals, &[]);
         pass.set_bind_group(1, binding, &[]);
@@ -5267,7 +5314,7 @@ impl OpaqueQuadPlan {
                 None => match current {
                     Some(OpaqueSegment::Quads(range)) => {
                         range.end = index + 1;
-                        self.quad_segment_px += bounds.area();
+                        self.quad_segment_px += bounds.intersect(mask).area();
                     }
                     Some(OpaqueSegment::Split { .. }) => {
                         self.push_blended(quad, clip_to(bounds.intersect(mask)))
@@ -5283,7 +5330,7 @@ impl OpaqueQuadPlan {
                     }
                     None => {
                         self.segments.push(OpaqueSegment::Quads(index..index + 1));
-                        self.quad_segment_px += bounds.area();
+                        self.quad_segment_px += bounds.intersect(mask).area();
                     }
                 },
             }

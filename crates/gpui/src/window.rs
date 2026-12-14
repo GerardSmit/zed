@@ -4959,10 +4959,15 @@ impl Window {
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
         let shown = bounds.intersect(&content_mask.bounds);
-        let over_layer = self.next_frame.scene.surfaces.iter().any(|surface| {
-            matches!(&surface.source, PaintSurfaceSource::Effect(effect) if effect.layer.is_some())
-                && surface.bounds.intersect(&surface.content_mask.bounds).intersect(&shown) == shown
+        let layer_under = self.next_frame.scene.surfaces.iter().rev().find_map(|surface| match &surface.source {
+            PaintSurfaceSource::Effect(effect)
+                if effect.layer.is_some() && surface.bounds.intersect(&surface.content_mask.bounds).intersect(&shown) == shown =>
+            {
+                Some(effect.adds)
+            }
+            _ => None,
         });
+        let (over_layer, over_light) = (layer_under.is_some(), layer_under == Some(true));
         self.next_frame.scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
@@ -4972,6 +4977,7 @@ impl Window {
                 corner_radii: corner_radii.scale(scale_factor),
                 opacity,
                 over_layer,
+                over_light,
             }),
             stretch: false,
         });
@@ -5020,6 +5026,7 @@ impl Window {
                 corner_radii: corner_radii.scale(scale_factor),
                 opacity,
                 layer: None,
+                adds: false,
             }),
             stretch: false,
         });
@@ -5040,6 +5047,31 @@ impl Window {
         kind: crate::EffectKind,
         color: crate::Rgba,
         base: crate::Rgba,
+    ) {
+        self.insert_effect_layer(bounds, corner_radii, kind, color, base, false);
+    }
+
+    /// Like [`Self::paint_effect_layer`], but the platform draws the effect over black and
+    /// its light is added to what the window drew at `bounds`: the window keeps its colour
+    /// there and only stops covering the layer.
+    pub fn paint_effect_light_layer(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        kind: crate::EffectKind,
+        color: crate::Rgba,
+    ) {
+        self.insert_effect_layer(bounds, corner_radii, kind, color, crate::Rgba { r: 0., g: 0., b: 0., a: 1. }, true);
+    }
+
+    fn insert_effect_layer(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        kind: crate::EffectKind,
+        color: crate::Rgba,
+        base: crate::Rgba,
+        adds: bool,
     ) {
         use crate::{PaintSurface, PaintSurfaceSource, SurfaceEffect};
 
@@ -5065,6 +5097,7 @@ impl Window {
                 corner_radii: corner_radii.scale(scale_factor),
                 opacity,
                 layer: Some(base),
+                adds,
             }),
             stretch: false,
         });

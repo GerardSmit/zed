@@ -1427,6 +1427,17 @@ pub struct BackdropBlur {
     /// Over an effect layer's cut-out ([`SurfaceEffect::layer`]): what lies under it is the
     /// platform's layer, so the platform blurs the layer there and the renderer skips it.
     pub over_layer: bool,
+    /// The layer under it adds its light to what the window drew ([`SurfaceEffect::adds`]):
+    /// the platform blurs the layer and the renderer blurs the window's own colour there,
+    /// leaving how much of the layer it covers as it is.
+    pub over_light: bool,
+}
+
+impl BackdropBlur {
+    /// Whether the renderer blurs what its own target holds under the blur.
+    pub fn reads_target(&self) -> bool {
+        !self.over_layer || self.over_light
+    }
 }
 
 impl PaintSurfaceSource {
@@ -1435,7 +1446,7 @@ impl PaintSurfaceSource {
     pub fn platform_layer(&self) -> bool {
         match self {
             PaintSurfaceSource::Effect(effect) => effect.layer.is_some(),
-            PaintSurfaceSource::BackdropBlur(blur) => blur.over_layer,
+            PaintSurfaceSource::BackdropBlur(blur) => !blur.reads_target(),
             _ => false,
         }
     }
@@ -1453,6 +1464,12 @@ pub enum EffectKind {
     Rings,
     /// Slow bands of light that brighten with the levels.
     Aurora,
+    /// Layered ridges that drift sideways and rise with the levels.
+    Waves,
+    /// Soft lights that wander and swell with the levels.
+    Orbs,
+    /// Strings across the fill that swing with the levels.
+    Strings,
 }
 
 /// An animated fill: the shader, the time and colour it draws with, and the levels it
@@ -1476,6 +1493,10 @@ pub struct SurfaceEffect {
     /// Drawn by the platform as a layer under the window, over this colour: the renderer
     /// clears what the window drew here instead. See [`crate::Window::paint_effect_layer`].
     pub layer: Option<crate::Rgba>,
+    /// The layer's light is added to what the window drew: the renderer keeps the colour
+    /// there and only stops covering the layer. See
+    /// [`crate::Window::paint_effect_light_layer`].
+    pub adds: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -693,7 +693,10 @@ struct SimpleQuadVarying {
 fn vs_quad_simple(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SimpleQuadVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let quad = load_quad(instance_id);
-    return simple_quad_varying(unit_vertex * quad.bounds.size + quad.bounds.origin, quad);
+    // As in `vs_quad`: raster only the part of the bounds the content mask keeps.
+    let mask = edges_of(quad.content_mask);
+    let position = unit_vertex * quad.bounds.size + quad.bounds.origin;
+    return simple_quad_varying(clamp(position, mask.xy - 1.0, mask.zw + 1.0), quad);
 }
 
 // `vs_quad_simple`'s output at a vertex placed at `position`, in device pixels.
@@ -2151,11 +2154,33 @@ fn fs_backdrop_composite(input: BackdropVarying) -> @location(0) vec4<f32> {
     return vec4<f32>(blurred.rgb, blurred.a * coverage);
 }
 
+// Over a light layer the target's alpha says how much of the layer under it shows, so only
+// the colour is replaced: the pipeline keeps the alpha and blends the colour by this one.
+@fragment
+fn fs_backdrop_light_composite(input: BackdropVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+    let region = backdrop_low_region();
+    let low = clamp(input.position.xy / backdrop.downscale, region.xy, region.zw);
+    let blurred = textureSampleLevel(t_backdrop, s_backdrop, low / backdrop.blur_size, 0.0);
+    let distance = quad_sdf(input.position.xy, backdrop.bounds, backdrop.corner_radii);
+    let coverage = saturate(0.5 - distance)
+        * fade_alpha(input.position.y, fade_vector(backdrop.content_fade))
+        * backdrop.opacity;
+    if (globals.premultiplied_alpha != 0u) {
+        return vec4<f32>(blurred.rgb * coverage, coverage);
+    }
+    return vec4<f32>(blurred.rgb, coverage);
+}
+
 // --- effects --- //
 //
-// A built-in animated fill (`gpui::SurfaceEffect`): bars, rings or an aurora in colours that
-// follow 32 levels (a sound's spectrum, lowest pitch first) at `time` seconds. Drawn through the
-// element's rounded corners, content mask and fade like the backdrop composite.
+// A built-in animated fill (`gpui::SurfaceEffect`): bars, rings, an aurora, waves, orbs or
+// strings in colours that follow 32 levels (a sound's spectrum, lowest pitch first) at `time`
+// seconds. Drawn through the element's rounded corners, content mask and fade like the
+// backdrop composite. The levels move the light more than the shapes, so loud music
+// brightens a fill without throwing it about.
 
 struct EffectParams {
     bounds: Bounds,
@@ -2223,7 +2248,7 @@ fn effect_bars(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(effect_tint(uv.x), clamp(bar * 0.85 * shade + glow, 0.0, 1.0));
 }
 
-// Rings around the centre: each swells with the bass and lights with its own band.
+// Rings around the centre: each breathes a little with the bass and lights with its own band.
 fn effect_rings(position: vec2<f32>) -> vec4<f32> {
     let size = effect.bounds.size;
     let scale = max(min(size.x, size.y), 1.0);
@@ -2233,11 +2258,11 @@ fn effect_rings(position: vec2<f32>) -> vec4<f32> {
     var light = 0.0;
     for (var ring = 0u; ring < 8u; ring++) {
         let level = effect_level(ring * 4u + 1u);
-        let place = 0.06 + f32(ring) * 0.075 + bass * 0.06 + 0.008 * sin(effect.time * 0.8 + f32(ring));
-        let width = 0.004 + level * 0.012;
-        light += (1.0 - smoothstep(width * 0.5, width * 1.5, abs(radius - place))) * (0.25 + 0.75 * level);
+        let place = 0.06 + f32(ring) * 0.075 + bass * 0.02 + 0.010 * sin(effect.time * 0.5 + f32(ring) * 0.9);
+        let width = 0.005 + level * 0.006;
+        light += (1.0 - smoothstep(width * 0.5, width * 1.5, abs(radius - place))) * (0.30 + 0.55 * level);
     }
-    light += (0.08 + 0.25 * bass) * exp(-radius * 5.0);
+    light += (0.08 + 0.15 * bass) * exp(-radius * 5.0);
     return vec4<f32>(effect_tint((position.x - effect.bounds.origin.x) / max(size.x, 1.0)), clamp(light, 0.0, 1.0));
 }
 
@@ -2253,15 +2278,91 @@ fn effect_aurora(uv: vec2<f32>) -> vec4<f32> {
         let centre = 0.3 + 0.16 * k
             + 0.08 * sin(uv.x * (2.5 + k) + t * (0.21 + 0.07 * k))
             + 0.04 * sin(uv.x * (7.0 - k) - t * (0.43 + 0.05 * k));
-        let width = 0.05 + 0.08 * energy + 0.04 * bass;
+        let width = 0.07 + 0.04 * energy + 0.02 * bass;
         let curtain = exp(-pow((uv.y - centre) / width, 2.0));
-        let shimmer = 0.75 + 0.25 * sin(uv.x * 40.0 + t * 2.0 + k * 2.1);
-        let band = curtain * shimmer * (0.25 + 0.9 * effect_level(layer * 9u + 2u));
+        let shimmer = 0.85 + 0.15 * sin(uv.x * 40.0 + t * 1.2 + k * 2.1);
+        let band = curtain * shimmer * (0.30 + 0.60 * effect_level(layer * 9u + 2u));
         light += band;
         tint += band * k * 0.5;
     }
     let lifted = mix(effect_tint(uv.x), vec3<f32>(1.0), clamp(tint * 0.25, 0.0, 0.45));
     return vec4<f32>(lifted, clamp(light * 0.8, 0.0, 1.0));
+}
+
+// One ridge over the ridges behind it (`light`): `k` counts from the far one, which lies highest.
+fn effect_ridge(light: f32, uv: vec2<f32>, k: f32, level: f32) -> f32 {
+    let t = effect.time;
+    let shape = 0.6 * sin(uv.x * (3.0 + 1.3 * k) + t * (0.25 + 0.08 * k) + 1.7 * k)
+        + 0.4 * sin(uv.x * (7.0 - 1.5 * k) - t * (0.18 + 0.05 * k) + 0.6 * k);
+    let crest = (0.58 + 0.14 * k) - (0.04 + 0.24 * level) * (0.5 + 0.5 * shape);
+    let brightness = 0.14 + 0.10 * k + 0.40 * level;
+    let depth = uv.y - crest;
+    let glow = 1.0 - smoothstep(0.0, 0.20, depth);
+    let rim = (1.0 - smoothstep(0.0, 0.012, depth)) * 0.6;
+    return mix(light, brightness * (0.30 + 0.70 * glow + rim), smoothstep(0.0, 0.006, depth));
+}
+
+// Three ridges drifting sideways, the nearest lowest: the treble lifts the far one, the bass
+// the near one, and each glows under its crest.
+fn effect_waves(uv: vec2<f32>) -> vec4<f32> {
+    var light = effect_ridge(0.0, uv, 0.0, effect_energy(20u, 12u));
+    light = effect_ridge(light, uv, 1.0, effect_energy(8u, 12u));
+    light = effect_ridge(light, uv, 2.0, effect_energy(0u, 8u));
+    return vec4<f32>(effect_tint(uv.x), clamp(light, 0.0, 1.0));
+}
+
+// One soft light at `point`: it wanders within `reach` of the centre at `pace`, from `phase`.
+fn effect_orb(point: vec2<f32>, reach: vec2<f32>, pace: vec2<f32>, phase: vec2<f32>, rest: f32, level: f32) -> f32 {
+    let offset = point - reach * sin(effect.time * pace + phase);
+    let radius = rest * (0.80 + 0.70 * level);
+    return exp(-dot(offset, offset) / (radius * radius)) * (0.16 + 0.75 * level);
+}
+
+// Four soft lights wandering on their own slow paths; each swells and brightens with its
+// share of the spectrum, the largest with the bass.
+fn effect_orbs(position: vec2<f32>) -> vec4<f32> {
+    let size = effect.bounds.size;
+    let scale = max(min(size.x, size.y), 1.0);
+    let point = (position - (effect.bounds.origin + size * 0.5)) / scale;
+    let half = size * 0.5 / scale;
+    let light = effect_orb(point, half * vec2<f32>(0.80, 0.55), vec2<f32>(0.11, 0.07), vec2<f32>(0.0, 1.3), 0.34, effect_energy(0u, 6u))
+        + effect_orb(point, half * vec2<f32>(0.70, 0.65), vec2<f32>(0.07, 0.10), vec2<f32>(2.1, 0.4), 0.27, effect_energy(6u, 8u))
+        + effect_orb(point, half * vec2<f32>(0.85, 0.50), vec2<f32>(0.09, 0.13), vec2<f32>(4.0, 2.6), 0.22, effect_energy(14u, 9u))
+        + effect_orb(point, half * vec2<f32>(0.60, 0.70), vec2<f32>(0.13, 0.08), vec2<f32>(5.3, 4.4), 0.17, effect_energy(23u, 9u));
+    let lifted = mix(
+        effect_tint((position.x - effect.bounds.origin.x) / max(size.x, 1.0)),
+        vec3<f32>(1.0),
+        clamp(light - 0.55, 0.0, 0.30));
+    return vec4<f32>(lifted, clamp(light * 0.9, 0.0, 1.0));
+}
+
+// One string, `k` from the top: a hairline at rest, swinging in standing waves that widen
+// and brighten with `level`. `edge` is one and a half pixels of the fill's height.
+fn effect_string(uv: vec2<f32>, k: f32, level: f32, edge: f32) -> f32 {
+    let lobes = 6.0 - k;
+    let morph = 0.5 + 0.5 * sin(effect.time * (0.20 + 0.03 * k) + 1.3 * k);
+    let swing = abs(mix(sin(3.14159265 * lobes * uv.x), sin(3.14159265 * (lobes + 1.0) * uv.x), morph));
+    let core = 0.0016 + 0.0005 * k;
+    let width = core + (0.006 + 0.050 * level) * swing * (0.15 + 0.85 * level);
+    let brightness = 0.30 + 0.60 * level;
+    let distance = abs(uv.y - (0.20 + 0.12 * k));
+    let band = 1.0 - smoothstep(width, width + edge, distance);
+    let rim = smoothstep(width * 0.45, width, distance);
+    let thin = clamp(core * 2.5 / width, 0.10, 1.0);
+    let line = 1.0 - smoothstep(core, core + edge, distance);
+    return band * brightness * thin * (0.45 + 0.55 * rim) + line * brightness * 0.55;
+}
+
+// Six strings across the fill, the treble at the top and the bass at the bottom.
+fn effect_strings(uv: vec2<f32>) -> vec4<f32> {
+    let edge = 1.5 / max(effect.bounds.size.y, 1.0);
+    let light = effect_string(uv, 0.0, effect_energy(27u, 5u), edge)
+        + effect_string(uv, 1.0, effect_energy(22u, 5u), edge)
+        + effect_string(uv, 2.0, effect_energy(17u, 5u), edge)
+        + effect_string(uv, 3.0, effect_energy(12u, 5u), edge)
+        + effect_string(uv, 4.0, effect_energy(7u, 5u), edge)
+        + effect_string(uv, 5.0, effect_energy(0u, 7u), edge);
+    return vec4<f32>(effect_tint(uv.x), clamp(light, 0.0, 1.0));
 }
 
 @fragment
@@ -2274,6 +2375,9 @@ fn fs_effect(input: EffectVarying) -> @location(0) vec4<f32> {
         case 1u: { color = effect_rings(input.position.xy); }
         case 2u: { color = effect_aurora(input.local); }
         case 3u: { color = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        case 4u: { color = effect_waves(input.local); }
+        case 5u: { color = effect_orbs(input.position.xy); }
+        case 6u: { color = effect_strings(input.local); }
         default: { color = effect_bars(input.local); }
     }
     let distance = quad_sdf(input.position.xy, effect.bounds, effect.corner_radii);
