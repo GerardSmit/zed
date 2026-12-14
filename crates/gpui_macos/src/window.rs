@@ -289,6 +289,11 @@ unsafe fn build_classes() {
             );
 
             decl.add_method(
+                sel!(acceptsFirstResponder),
+                yes as extern "C" fn(&Object, Sel) -> BOOL,
+            );
+
+            decl.add_method(
                 sel!(_opaqueRectForWindowMoveWhenInTitlebar),
                 opaque_rect_for_window_move_when_in_titlebar
                     as extern "C" fn(&Object, Sel) -> NSRect,
@@ -2551,6 +2556,23 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
 
 extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let window_state = unsafe { get_window_state(this) };
+    if matches!(
+        unsafe { native_event.eventType() },
+        NSEventType::NSLeftMouseDown
+            | NSEventType::NSRightMouseDown
+            | NSEventType::NSOtherMouseDown
+    ) {
+        unsafe {
+            let window: id = msg_send![this, window];
+            if !window.is_null() {
+                let responder: id = msg_send![window, firstResponder];
+                let this_id = this as *const Object as id;
+                if responder != this_id {
+                    let _: BOOL = msg_send![window, makeFirstResponder: this_id];
+                }
+            }
+        }
+    }
     let weak_window_state = Arc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
     let window_height = lock.content_size().height;
@@ -2838,8 +2860,21 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
         return;
     }
 
+    // An embedded native subview (web view) that held first responder leaves the window itself
+    // as first responder when it is hidden or removed, which stops all key events reaching GPUI.
+    let restore_focus = (selector == sel!(windowDidBecomeKey:) && is_active)
+        .then(|| (lock.native_window, lock.native_view.as_ptr() as id));
     let executor = lock.foreground_executor.clone();
     drop(lock);
+
+    if let Some((native_window, native_view)) = restore_focus {
+        unsafe {
+            let responder: id = msg_send![native_window, firstResponder];
+            if responder.is_null() || responder == native_window {
+                let _: BOOL = msg_send![native_window, makeFirstResponder: native_view];
+            }
+        }
+    }
 
     let a11y_events = {
         let mut lock = window_state.lock();
