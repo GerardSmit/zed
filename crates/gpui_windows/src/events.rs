@@ -568,6 +568,11 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
+        // A child window (e.g. a web view) that held keyboard focus otherwise keeps it after a
+        // click on GPUI content. Popups are never the active window and must not take focus.
+        if unsafe { GetActiveWindow() == handle && GetFocus() != handle } {
+            unsafe { SetFocus(Some(handle)) }.log_err();
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
