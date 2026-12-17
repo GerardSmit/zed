@@ -538,6 +538,11 @@ impl PlatformSurfaceAttachment for Portal {
         Ok(())
     }
 
+    fn commit(&self) -> Result<()> {
+        unsafe { self.state.borrow().comp_device.Commit()? };
+        Ok(())
+    }
+
     fn bounds(&self) -> Bounds<DevicePixels> {
         self.state.borrow().bounds.get()
     }

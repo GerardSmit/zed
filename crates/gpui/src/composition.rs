@@ -327,6 +327,12 @@ pub trait PlatformSurfaceAttachment {
     }
     /// Updates whether the native surface is shown.
     fn set_visible(&self, visible: bool) -> Result<()>;
+    /// Commits pending changes to the platform compositor, such as native content attached
+    /// to the surface after its geometry was last set. Platforms without a separate commit
+    /// keep the default no-op.
+    fn commit(&self) -> Result<()> {
+        Ok(())
+    }
     /// Returns the platform attachment object: on Windows the surface's
     /// `IDCompositionVisual` as a `windows::core::IUnknown`, to be cast and handed to, for
     /// example, `ICoreWebView2CompositionController::SetRootVisualTarget`.
@@ -633,6 +639,10 @@ impl PlatformSurfaceAttachment for ManagedPlatformSurface {
         self.platform_surface.compositor_recreated(platform_context)
     }
 
+    fn commit(&self) -> Result<()> {
+        self.platform_surface.commit()
+    }
+
     fn set_compositor_recreated_callback(
         &self,
         callback: Rc<dyn Fn(Box<dyn Any>) -> Result<()>>,
@@ -729,6 +739,13 @@ impl WindowCompositionSurface {
             overlay,
         });
         Ok(())
+    }
+
+    /// Commits the platform compositor so native content attached to this surface since its
+    /// last placement (for example a hosted view's visual) shows without waiting for a
+    /// geometry change.
+    pub fn commit(&self) -> Result<()> {
+        self.platform_surface()?.commit()
     }
 
     /// Shows or hides a native surface by hand. A surface shown this way is no longer
